@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "blackhole-diffusion"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pure Python full-rank chordless cycle basis — zero dependencies"
 readme = "README.md"
 license = {text = "MIT"}
@@ -46,9 +46,9 @@ benchmark = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/m15154178071-cmyk/blackhole-diffusion"
-Repository = "https://github.com/m15154178071-cmyk/blackhole-diffusion"
-Issues = "https://github.com/m15154178071-cmyk/blackhole-diffusion/issues"
+Homepage = "https://github.com/SnowGuardDragonSpring/blackhole-diffusion"
+Repository = "https://github.com/SnowGuardDragonSpring/blackhole-diffusion"
+Issues = "https://github.com/SnowGuardDragonSpring/blackhole-diffusion/issues"
 
 [tool.setuptools]
 py-modules = ["blackhole_diffusion"]

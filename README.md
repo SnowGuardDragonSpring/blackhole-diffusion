@@ -53,7 +53,7 @@ pip install blackhole-diffusion
 ### From a source checkout
 
 ```bash
-git clone https://github.com/m15154178071-cmyk/blackhole-diffusion.git
+git clone https://github.com/SnowGuardDragonSpring/blackhole-diffusion.git
 cd blackhole-diffusion
 pip install -e .
 ```

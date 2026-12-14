@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.1.2] - 2026-12-14
+
+### Fixed / 修复
+- **PyPI Release Alignment**: Prepare a new release containing the current repository source; PyPI releases are immutable, so the existing 0.1.1 artifact cannot be replaced.
+  - 对齐 PyPI 与当前仓库代码；由于 PyPI 版本不可覆盖，使用新版本发布。
+- **Project Links**: Point package metadata and source-checkout instructions to the current GitHub repository.
+  - 将包元数据和源码安装说明中的链接更新为当前 GitHub 仓库。
+
 ## [0.1.1] - 2026-11-13
 
 ### Added / 新增
