@@ -98,6 +98,8 @@ def test_real_graphs(graph_indices=range(1, 11)):
             "time": dt,
             "status": status,
         })
+        assert status == "PASS", f"{fname} 满秩校验失败: {status}"
+    assert len(results) > 0, "未找到任何测试图文件"
     return results
 
 

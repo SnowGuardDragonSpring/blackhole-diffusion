@@ -271,6 +271,11 @@ class TestBlackholeDiffusion(unittest.TestCase):
                 f.write("# string edge file\nA B\nB C\nC A\n")
             self.assertEqual(chordless_cycle_basis(str_inp), [{"A", "B", "C"}])
 
+            padded_inp = os.path.join(td, "padded_in.txt")
+            with open(padded_inp, "w", encoding="utf-8") as f:
+                f.write("001 002\n002 003\n003 001\n")
+            self.assertEqual(chordless_cycle_basis(padded_inp), [{"001", "002", "003"}])
+
 
 if __name__ == "__main__":
     unittest.main()

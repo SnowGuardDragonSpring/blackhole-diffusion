@@ -30,7 +30,7 @@ from typing import (
     Tuple,
 )
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 
 # ── 纯静默调试桩（对外发布版本零外部依赖，保持生产环境静默） ──
@@ -492,7 +492,8 @@ class StaticMethod:
         """从文件读取边数据（支持整数与字符串节点标签，自动跳过空行与 # 注释行）。"""
         def _parse_node(token: str) -> Any:
             try:
-                return int(token)
+                val = int(token)
+                return val if str(val) == token else token
             except ValueError:
                 return token
 

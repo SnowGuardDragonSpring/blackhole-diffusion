@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.1.5] - 2026-12-21
+
+### Fixed / 修复
+- **Preserve Leading-Zero String IDs (`StaticMethod.input_file_lines`)**: Keep zero-padded numeric tokens (e.g., `"001"`) as `str` instead of coercing them to `int`, avoiding ID collisions and semantic loss.
+  - 修复文本文件中带前导零的数字字符串标签（如 `001`）被强转为整数的问题，完整保留原始标签语义。
+
+### Added / 新增
+- **Multi-Version CI Workflow (`.github/workflows/ci.yml`)**: Automated `unittest` and CLI verification on `push` / `pull_request` across Python `3.8`, `3.10`, `3.12`, and `3.13`.
+  - 新增 GitHub Actions 多版本 CI（Python 3.8 / 3.10 / 3.12 / 3.13），自动运行单元测试与 CLI 校验。
+- **Assertions in Real Graph Tests (`test/test_real_graphs.py`)**: Added explicit full-rank `PASS` assertions to `test_real_graphs`.
+  - 为 `test_real_graphs.py` 补充满秩 `PASS` 断言。
+
 ## [0.1.4] - 2026-12-21
 
 ### Fixed / 修复
