@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.1.3] - 2026-12-21
+
+### Changed / 优化与整理
+- **Pipeline & Code Cleanup (`blackhole_diffusion.py`)**:
+  - Incremental EID assignment in `BlockwiseCycleReducer.eids_to_vector` for newly discovered edges during incremental reduction.
+  - Early exit in `MainController.generate_target_cycles_original` after 3–5 cycle extraction when full rank or rank gap $\le 1$ is reached, followed by 3-tier dispatch (`gap == 1` spanning-tree completion, `<= 10%` high-dim Horton, and `DevouringBlackholeBuilder` fallback).
+  - Removed unused imports, dead classes/methods (`SingleDimensionCycleReducer` and legacy helpers), and global `gc.disable()`, keeping the single-file core clean and self-contained.
+  - 完善 3–5 环提前退出与三级分流补全流程，清理冗余导入、死代码及全局 `gc.disable()`，更新模块与接口注释。
+
+### Fixed / 修复
+- **Cycle Sorting Key**: Fixed `key=len` in `MainController.iterate_target_cycles` to `key=lambda cyc: len(cyc[2])` so candidate cycles sort by vertex count rather than tuple arity.
+  - 修复 `MainController.iterate_target_cycles` 中三元组按 `key=len` 排序无效的问题。
+
+### Added / 新增
+- **Expanded Boundary & Topology Tests (`test/test_basic.py`)**: Expanded unit tests from 7 to 15 cases covering self-loops, duplicate reverse edges, non-contiguous/negative/string/Unicode/tuple/mixed node IDs, disconnected long cycles, articulation/bridge/theta graphs, `K3,3`, `Q3`, Petersen, Dodecahedron, Heawood, `C100`, `K7`, and file I/O.
+  - 将单元测试扩充至 15 项，覆盖各类边界输入与高围长/对称/二分/非连通特殊拓扑。
+
 ## [0.1.2] - 2026-12-14
 
 ### Fixed / 修复

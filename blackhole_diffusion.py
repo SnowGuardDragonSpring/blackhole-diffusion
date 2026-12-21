@@ -1,61 +1,37 @@
+"""
+blackhole-diffusion: 纯 Python 零依赖满秩无弦环基提取算法。
+
+主要对外接口：
+  - chordless_cycle_basis(edges, output_file=None)       -> List[Set[int]]
+  - chordless_cycle_basis_edges(edges, output_file=None) -> List[FrozenSet[Tuple[int, int]]]
+  - get_cycles_results(raw_edges)                        -> List[Set[int]]
+"""
+
 import os
 os.environ["PYDEVD_DISABLE_FILE_VALIDATION"] = "1"
 
 # ── 标准库 ──
-import array
-import base64
-import bisect
-import collections
-import collections.abc
-import contextlib
-import csv
-import ctypes
-import datetime
 import enum
-import functools
-import gc
-import importlib
 import itertools
-import json
-import math
-import os
 import re
-import stat
-import subprocess
 import sys
-import tempfile
-import threading
 import time
-import heapq
-import unicodedata
 from collections import Counter, defaultdict, deque
-from functools import lru_cache
 from typing import (
     Any,
-    Callable,
     DefaultDict,
-    Deque,
     Dict,
     FrozenSet,
     Generator,
     Iterable,
     List,
-    NamedTuple,
     Optional,
     Set,
     Tuple,
-    Union,
 )
 
-# 立即禁用自动垃圾回收，防止程序退出时卡顿
-gc.disable()
+__version__ = "0.1.3"
 
-
-# ── 平台特定 ──
-try:
-    from ctypes import wintypes
-except Exception:
-    wintypes = None
 
 # ── 纯静默调试桩（对外发布版本零外部依赖，保持生产环境静默） ──
 class Debug:
@@ -294,11 +270,6 @@ class IntPairBijectiveCodec:
         pad_len = self.max_str_len - len(s)
         return tuple(idxs + [self.PAD_INDEX] * pad_len)
 
-    def _index_vec_to_str(self, vec: Tuple[int, ...]) -> str:
-        return "".join(
-            self.idx_to_char[i] for i in vec if i != self.PAD_INDEX
-        )
-
     # ================================================================
     # 二级：索引 <-> 定长字符串片段
     # ================================================================
@@ -357,11 +328,64 @@ class IntPairBijectiveCodec:
     # ================================================================
 
     @staticmethod
-    def _normalize_pair(pair: Tuple[int, int]) -> Tuple[int, int]:
-        u, v = pair
-        if u == v:
-            raise ValueError(f"自配对 ({u}, {v}) 不在编码域内")
-        return (min(u, v), max(u, v))
+    def build_long_int_mapping(
+        raw_edges: Iterable[Tuple[Any, Any]]
+    ) -> Tuple[Set[Tuple[int, int]], List[int], Dict[int, Any]]:
+        """
+        新建静态函数：
+        1. 建立边元素的索引值字典 elem_to_idx（按 (type, val) 区分避免碰撞）；
+        2. 调用 IntPairBijectiveCodec 把边元素转为 int，再与索引字典值拼接成长整数；
+        3. 长整数排序后保存为 list，用列表索引值重新组边返回给 MainController；
+        4. 返回 (rebuilt_edges, sorted_long_ints, long_int_to_orig) 供出口还原。
+        """
+        edge_list = list(raw_edges)
+        elem_to_idx: Dict[Tuple[type, Any], int] = {}
+        idx_to_elem: Dict[int, Any] = {}
+        idx_edges: Set[Tuple[int, int]] = set()
+
+        for u, v in edge_list:
+            ku = (type(u), u)
+            if ku not in elem_to_idx:
+                idx = len(elem_to_idx)
+                elem_to_idx[ku] = idx
+                idx_to_elem[idx] = u
+            kv = (type(v), v)
+            if kv not in elem_to_idx:
+                idx = len(elem_to_idx)
+                elem_to_idx[kv] = idx
+                idx_to_elem[idx] = v
+            iu = elem_to_idx[ku]
+            iv = elem_to_idx[kv]
+            idx_edges.add((min(iu, iv), max(iu, iv)))
+
+        if not idx_edges:
+            return set(), [], {}
+
+        codec = IntPairBijectiveCodec(idx_edges)
+        idx_width = len(str(len(elem_to_idx)))
+
+        idx_to_long_int: Dict[int, int] = {}
+        long_int_to_orig: Dict[int, Any] = {}
+        for idx, orig_val in idx_to_elem.items():
+            enc_str = codec.encode_str(codec.int_to_str[idx])
+            enc_int = int.from_bytes(enc_str.encode("utf-8"), "big")
+            long_int = int(f"{enc_int}{idx:0{idx_width}d}")
+            idx_to_long_int[idx] = long_int
+            long_int_to_orig[long_int] = orig_val
+
+        sorted_long_ints = sorted(long_int_to_orig.keys())
+        long_int_to_list_idx = {val: i for i, val in enumerate(sorted_long_ints)}
+
+        rebuilt_edges: Set[Tuple[int, int]] = set()
+        for u, v in edge_list:
+            lu = idx_to_long_int[elem_to_idx[(type(u), u)]]
+            lv = idx_to_long_int[elem_to_idx[(type(v), v)]]
+            if lu != lv:
+                i1 = long_int_to_list_idx[lu]
+                i2 = long_int_to_list_idx[lv]
+                rebuilt_edges.add((min(i1, i2), max(i1, i2)))
+
+        return rebuilt_edges, sorted_long_ints, long_int_to_orig
 
     def _encode_edges(self) -> None:
         # 保留归一化 + 去重 + 排序
@@ -457,172 +481,6 @@ class IntPairBijectiveCodec:
             else:
                 result.add((u, v))
         return result
-
-    # ================================================================
-    # 实例级反解接口
-    # ================================================================
-
-    def decode_encoded_pair(self, enc_pair: Tuple[str, str]) -> Tuple[Any, Any]:
-        u = self.decode_to_value(enc_pair[0])
-        v = self.decode_to_value(enc_pair[1])
-        return (u, v)
-
-    def decode_all_encoded_pairs(self) -> Set[Tuple[Any, Any]]:
-        return self.decode_encoded_pairs_static(
-            encoded_pairs=set(self.encoded_pair_to_id.keys()),
-            utf8_hex_set=set(self.char_to_utf8hex.values()),
-            full_pad_str=self.full_pad_str,
-            single_dash="-",
-            original_str_cache=self.original_str_cache,
-            original_int_cache=self.original_int_cache,
-        )
-
-    # ================================================================
-    # 查询接口
-    # ================================================================
-
-    def get_char_index_map(self) -> Dict[str, int]:
-        m = dict(self.char_to_idx)
-        m["<PAD>"] = self.PAD_INDEX
-        return m
-
-    def get_char_utf8_map(self) -> Dict[str, str]:
-        return dict(self.char_to_utf8hex)
-
-    def get_pad_info(self) -> Dict[str, Any]:
-        return {
-            "pad_char_hex": self.pad_char_hex,
-            "pad_index": self.pad_index,
-            "index_str_len": self.index_str_len,
-            "max_str_len": self.max_str_len,
-            "encoded_str_len": self.encoded_str_len,
-            "full_pad_str": self.full_pad_str,
-        }
-
-    def get_edge_count_info(self) -> Dict[str, Any]:
-        """返回边计数、自环、普通边信息。"""
-        return {
-            "edge_count": dict(self.edge_count),
-            "self_loop_keys": set(self.self_loop_keys),
-            "self_loop_keys_by_uv": set(self.self_loop_keys_by_uv),
-            "normal_keys": set(self.normal_keys),
-        }
-
-    def encode_transitive_pair_index(
-        self, pair_ids: List[Tuple[int, int]]
-    ) -> Dict[Tuple[int, int], int]:
-        transitive_index: Dict[Tuple[int, int], int] = {}
-        for idx, (id_a, id_b) in enumerate(sorted(set(pair_ids))):
-            transitive_index[(id_a, id_b)] = idx
-        return transitive_index
-
-
-    # ================================================================
-    # 静态反解一条龙
-    # ================================================================
-
-    @staticmethod
-    def decode_encoded_pairs_one_shot(
-        encoded_pairs: Set[Tuple[str, str]],
-        raw_edges: Set[Tuple[int, int]],
-        single_dash: str = "-",
-    ) -> Set[Tuple[Any, Any]]:
-        """
-        静态一条龙反解：内部实例化 codec，取变量，再反解。
-
-        Args:
-            encoded_pairs:
-                编码后的字符串对集合 {(enc_u, enc_v), ...}
-            raw_edges:
-                原始边集合，用于内部重新构造 codec，
-                从而拿到 utf8_hex_set、full_pad_str、original_str_cache、
-                original_int_cache。
-            single_dash: 单字符 '-'，默认 "-"
-
-        Returns:
-            还原后的原始数据对集合。两端都是 int 时按 (min, max) 规范化。
-        """
-        # 1. 内部实例化 codec，取全部所需变量
-        codec = IntPairBijectiveCodec(set(raw_edges))
-
-        utf8_hex_set: Set[str] = set(codec.char_to_utf8hex.values())
-        full_pad_str: str = codec.full_pad_str
-        original_str_cache: Dict[str, Any] = codec.original_str_cache
-        original_int_cache: Dict[int, Any] = codec.original_int_cache
-
-        # 2. 参数自检
-        index_str_len = len(full_pad_str)
-        if index_str_len <= 0:
-            raise ValueError("full_pad_str 长度必须大于 0")
-        if full_pad_str != single_dash * index_str_len:
-            raise ValueError(
-                f"full_pad_str({full_pad_str!r}) 必须由 {index_str_len} 个 "
-                f"single_dash({single_dash!r}) 组成"
-            )
-        if not isinstance(utf8_hex_set, (set, frozenset)):
-            raise TypeError(
-                f"utf8_hex_set 必须是 set，实际收到 {type(utf8_hex_set).__name__}"
-            )
-
-        # 3. 按 UTF-8 hex 数值排序，索引与编码时一致
-        sorted_utf8_hex_list: List[str] = sorted(
-            utf8_hex_set, key=lambda h: int(h, 16)
-        )
-
-        # 4. 索引 -> 原始字符
-        idx_to_char: Dict[int, str] = {}
-        for i, hex_str in enumerate(sorted_utf8_hex_list):
-            idx_to_char[i] = bytes.fromhex(hex_str).decode("utf-8")
-
-        # 5. 单个编码串 -> 原始值
-        def _decode_one(encoded: str) -> Any:
-            # 5.1 全长补位段替换为空格
-            s = encoded.replace(full_pad_str, " ")
-            # 5.2 单个 '-' 替换为空格
-            s = s.replace(single_dash, " ")
-            # 5.3 split 得到真实索引
-            parts = s.split()
-
-            # 5.4 索引 -> 字符 -> 拼接
-            chars: List[str] = []
-            for p in parts:
-                idx = int(p)
-                if idx not in idx_to_char:
-                    raise KeyError(
-                        f"索引 {idx} 超出字符集合范围（共 {len(idx_to_char)} 个字符）"
-                    )
-                chars.append(idx_to_char[idx])
-            raw_str = "".join(chars)
-
-            # 5.5 先查字符串备份
-            if raw_str in original_str_cache:
-                return original_str_cache[raw_str]
-
-            # 5.6 再转整数查整数备份
-            try:
-                iv = int(raw_str)
-            except (TypeError, ValueError):
-                iv = None
-            if iv is not None and iv in original_int_cache:
-                return original_int_cache[iv]
-
-            raise KeyError(f"拼接结果 {raw_str!r} 在原始数据备份中不存在")
-
-        # 6. 遍历反解
-        result: Set[Tuple[Any, Any]] = set()
-        for enc_u, enc_v in encoded_pairs:
-            u = _decode_one(enc_u)
-            v = _decode_one(enc_v)
-            if u == v:
-                continue
-            if isinstance(u, int) and isinstance(v, int):
-                result.add((min(u, v), max(u, v)))
-            else:
-                result.add((u, v))
-
-        return result
-
-
 
 
 # ==========================================
@@ -751,30 +609,6 @@ class StaticMethod:
         return components_edges
 
     @staticmethod
-    def cycle_convert_eids_and_edges(
-        cycle: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]],
-        adj: Dict[int, Set[int]],
-        edge_to_eid: Dict[Tuple[int, int], int]
-    ) -> Tuple[Set[int], Set[Tuple[int, int]], bool]:
-        """将三元组转换为边ID集合和边集合，并返回有效性（简单无弦环）"""
-        nodes = cycle[2]
-        if len(nodes) < 3:
-            return set(), set(), False
-        for n in nodes:
-            if len(adj[n] & nodes) != 2:
-                return set(), set(), False
-        edges_set = set()
-        for n in nodes:
-            neighbors = adj[n] & nodes
-            for nb in neighbors:
-                if nb > n:
-                    edges_set.add((n, nb))
-        eids_set = {edge_to_eid[e] for e in edges_set if e in edge_to_eid}
-        if len(edges_set) != len(nodes):
-            return set(), set(), False
-        return eids_set, edges_set, True
-
-    @staticmethod
     def extract_chord_set(global_edges: Set[Tuple[int, int]]):
         """确定性地提取弦边集和树边集（低度优先策略）"""
         normalized_global = set()
@@ -900,65 +734,6 @@ class StaticMethod:
             else:
                 return [], []
         return (endpoints, midpoints) if len(endpoints) == 2 else ([], [])
-
-    @staticmethod
-    def generate_chordless_cycle_list(
-        path: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]],
-        adj: Dict[int, Set[int]],
-        edge_to_eid: Dict[Tuple[int, int], int],
-    ) -> Tuple[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]], bool]:
-        """基于无弦路径的两个端点，寻找公共邻居闭合成无弦环。"""
-        empty_cycle: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]] = (frozenset(), frozenset(), frozenset())
-        result = StaticMethod._validate_and_build_local_path(path, adj, -1)
-        if result is None:
-            return [empty_cycle], False
-        path_set, local_adj = result
-        endpoints: List[int] = []
-        for node in path_set:
-            local_deg = len(local_adj.get(node, set()))
-            global_induced_deg = len(adj.get(node, set()) & path_set)
-            if local_deg != global_induced_deg:
-                return [empty_cycle], False
-            if local_deg == 1:
-                endpoints.append(node)
-            elif local_deg != 2:
-                return [empty_cycle], False
-        if len(endpoints) != 2:
-            return [empty_cycle], False
-        endpoint_a, endpoint_b = endpoints
-        candidate_nodes = (adj.get(endpoint_a, set()) & adj.get(endpoint_b, set())) - path_set
-        forbidden_nodes: Set[int] = set()
-        for node in path_set:
-            if len(local_adj.get(node, set())) == 2:
-                forbidden_nodes.update(adj.get(node, set()))
-        candidate_nodes -= forbidden_nodes
-        cycles_list: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
-        for node in candidate_nodes:
-            cycle_nodes = path_set | {node}
-            if any(len(adj.get(n, set()) & cycle_nodes) != 2 for n in cycle_nodes):
-                continue
-            edges_set = {
-                (min(u, v), max(u, v))
-                for u in cycle_nodes
-                for v in adj.get(u, set()) & cycle_nodes
-                if u < v
-            }
-            if len(edges_set) != len(cycle_nodes):
-                continue
-            eids_set: Set[int] = set()
-            all_valid = True
-            for edge in edges_set:
-                eid = edge_to_eid.get(edge)
-                if eid is None:
-                    all_valid = False
-                    break
-                eids_set.add(eid)
-            if not all_valid:
-                continue
-            cycles_list.append((frozenset(eids_set), frozenset(edges_set), frozenset(cycle_nodes)))
-        return (cycles_list, True) if cycles_list else ([empty_cycle], False)
-
-
 
     @staticmethod
     def _final_incremental_reduction(global_edges: Set[Tuple[int, int]], candidates: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]], global_target_rank: int, initial_basis: Optional[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = None
@@ -1185,23 +960,6 @@ class DataInitialization:
         # ---- 生成全局生成树基本环 ----
         self.basis, self.chord_to_cycle = self.build_global_spanning_tree_basis()
         self.duration = time.time() - self.time_start
-
-    def generate_node_to_other_edges(self) -> Dict[int, Set[Tuple[int, int]]]:
-        """
-        构建 node → 该节点与“不在其任一相邻节点邻域中”的节点组成的边。
-
-        对每条边 (u, v)：
-            - node ∈ adj[u] \\ adj[v] → 记下 (u, node)
-            - node ∈ adj[v] \\ adj[u] → 记下 (v, node)
-        """
-        self.node_to_other_edges = defaultdict(set)
-        for u, v in self.global_edges:
-            for node in self.adj[u] - self.adj[v]:
-                self.node_to_other_edges[u].add((min(node, u), max(node, u)))
-            for node in self.adj[v] - self.adj[u]:
-                self.node_to_other_edges[v].add((min(node, v), max(node, v)))
-        return self.node_to_other_edges
-
 
     # ================================================================
     # 全局生成树基本环
@@ -1436,85 +1194,62 @@ class BlockwiseCycleReducer:
     def __init__(
         self,
         global_edges: Set[Tuple[int, int]],
-        candidates: Optional[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = None
+        candidates: Optional[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = None,
+        freq_candidates: Optional[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = None,
     ) -> None:
         Debug.class_debug(__class__.__name__, "Initializing BlockwiseCycleReducer")
         self.global_edges: Set[Tuple[int, int]] = {(u, v) if u < v else (v, u) for u, v in global_edges if u != v}
         self.candidates: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = candidates or []
-        self.nodes: Set[int] = {u for e in self.global_edges for u in e}
-        self.adj: Dict[int, Set[int]] = defaultdict(set)
+        self._freq_source = freq_candidates if freq_candidates is not None else self.candidates
 
-        # ✅ 缺失键返回 -1，与合法 eid 不冲突
-        self.edge_to_idx: Dict[Tuple[int, int], int] = defaultdict(lambda: -1)
-        self.eid_to_edge: Dict[int, Tuple[int, int]] = defaultdict(lambda: (-1, -1))
+        self.edge_to_idx: Dict[Tuple[int, int], int] = {}
+        self.eid_to_edge: Dict[int, Tuple[int, int]] = {}
+        self.edge_freq: Dict[Tuple[int, int], int] = {}
+        self.edges_to_cycles_mapping: Dict[Tuple[int, int], List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = {}
 
         self.global_edges, self.edge_to_idx = self._build_graph()
         self.eid_count: int = len(self.edge_to_idx)
 
-        self.connected_components_count: int = self.get_connected_components_count()
-        self.is_connected: bool = (self.connected_components_count == 1)
-        self.target_rank: int = len(self.global_edges) - len(self.nodes) + self.connected_components_count
-
         # 统一输出结构
         self.valid_basis: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
 
-        # CSR 引擎专属状态
-        self.block_size: int = 64
-        self.candidate_data: array.array = array.array('Q')
-        self.candidate_map: Dict[int, Tuple[int, int]] = {}
+        # CSR 稀疏分块引擎专属状态（256-bit 块宽，仅存非零块，原地异或）
+        self.block_shift: int = 8
+        self.block_mask: int = 255
+        self.block_size: int = 256
+        self.candidate_map: Dict[int, Tuple[Tuple[int, int], ...]] = {}
 
         self._preload_historical_candidate()
 
     def _build_graph(self) -> Tuple[Set[Tuple[int, int]], Dict[Tuple[int, int], int]]:
         """
-        构建邻接表与局部 EID 映射。
-        - 规范化边：(min, max)
-        - 跳过自环
-        - 去重
-        - 返回的边集与 edge_to_idx 的键集完全一致
+        构建紧凑局部 EID 映射：
+        - 若提供候选环频次来源，仅给实际出现过的活跃边（freq > 0）分配 EID，直接放弃空 EID；
+        - 按出现频次降序分配 EID（高频边低 EID 聚集在低块，稀有边高 EID 优先做主元降低 Fill-in）。
         """
-        filtered_edges: Set[Tuple[int, int]] = set()
+        g_edges = self.global_edges
+        if self._freq_source:
+            edges_to_cycles: Dict[Tuple[int, int], List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = defaultdict(list)
+            for cyc in self._freq_source:
+                if isinstance(cyc, tuple) and len(cyc) == 3 and cyc[1]:
+                    for u, v in cyc[1]:
+                        e = (u, v) if u < v else (v, u)
+                        if e in g_edges:
+                            edges_to_cycles[e].append(cyc)
+            self.edges_to_cycles_mapping = edges_to_cycles
+            edge_freq = {e: len(cs) for e, cs in edges_to_cycles.items()}
+            self.edge_freq = edge_freq
+            ordered_edges = sorted(edge_freq.keys(), key=lambda e: (-edge_freq[e], e))
+        else:
+            ordered_edges = sorted(g_edges)
 
-        eid: int = 0
-        for u, v in sorted(self.global_edges):
-            if u == v:
-                # 跳过自环
-                continue
-            un, vn = min(u, v), max(u, v)
-            edge = (un, vn)
+        edge_to_idx = self.edge_to_idx
+        eid_to_edge = self.eid_to_edge
+        for eid, edge in enumerate(ordered_edges):
+            edge_to_idx[edge] = eid
+            eid_to_edge[eid] = edge
 
-            # 去重（sorted 后重复边会相邻，但直接用 set 判断更稳）
-            if edge in self.edge_to_idx:
-                continue
-
-            filtered_edges.add(edge)
-            self.nodes.update((un, vn))
-            self.adj[un].add(vn)
-            self.adj[vn].add(un)
-
-            self.edge_to_idx[edge] = eid
-            self.eid_to_edge[eid] = edge
-            eid += 1
-
-        return filtered_edges, self.edge_to_idx
-
-    def get_connected_components_count(self) -> int:
-        if not self.nodes:
-            return 0
-        visited: Set[int] = set()
-        components: int = 0
-        for node in self.nodes:
-            if node not in visited:
-                components += 1
-                q: deque = deque([node])
-                visited.add(node)
-                while q:
-                    curr: int = q.popleft()
-                    for nbr in self.adj[curr]:
-                        if nbr not in visited:
-                            visited.add(nbr)
-                            q.append(nbr)
-        return components
+        return g_edges, edge_to_idx
 
     def _preload_historical_candidate(self) -> None:
         for cyc in self.candidates:
@@ -1527,148 +1262,83 @@ class BlockwiseCycleReducer:
             FrozenSet[Tuple[int, int]],
             FrozenSet[int]
         ]
-    ) -> array.array:
-        """
-        根据 cycle[1] 的真实边集合构建 CSR 块压缩向量。
-
-        cycle[0] 仅作为缓存，不参与 GF(2) 向量构造。
-        当前 Reducer 使用自己的 edge_to_idx，避免 EID 空间不一致。
-        """
-
+    ) -> Dict[int, int]:
+        """根据 cycle[1] 构建稀疏分块字典 {block_id: block_mask}，跳过所有空块。"""
         if not isinstance(cycle, tuple) or len(cycle) != 3:
-            return array.array('Q')
+            return {}
 
         edges = cycle[1]
         nodes = cycle[2]
-
         if not edges or not nodes:
-            return array.array('Q')
+            return {}
 
-        # 简单环 / 简单路径的基本边数约束
-        if len(edges) not in {
-            len(nodes) - 1,
-            len(nodes)
-        }:
-            return array.array('Q')
+        n_edges = len(edges)
+        n_nodes = len(nodes)
+        if n_edges != n_nodes and n_edges != n_nodes - 1:
+            return {}
 
-        # --------------------------------------------------
-        # 真实边 → 当前 Reducer 的局部 EID
-        # --------------------------------------------------
-        local_eids = []
+        edge_to_idx = self.edge_to_idx
+        eid_to_edge = self.eid_to_edge
+        g_edges = self.global_edges
+        shift = self.block_shift
+        mask = self.block_mask
+        vec: Dict[int, int] = {}
 
-        for edge in edges:
-            u, v = edge
-            edge = (min(u, v), max(u, v))
-
-            eid = self.edge_to_idx[edge]
-
+        for u, v in edges:
+            e = (u, v) if u < v else (v, u)
+            eid = edge_to_idx.get(e, -1)
             if eid == -1:
-                # 候选边不属于当前全局图
-                return array.array('Q')
-
-            local_eids.append(eid)
-
-        if not local_eids:
-            return array.array('Q')
-
-        # --------------------------------------------------
-        # 构建 CSR block vector
-        # 格式：
-        # [block_id, block_value, block_id, block_value, ...]
-        # --------------------------------------------------
-        vector_data: List[int] = []
-
-        current_blk = -1
-        current_val = 0
-
-        for eid in sorted(local_eids):
-            blk = eid >> 6
-            rem = eid & 63
-
-            if blk != current_blk:
-                if current_blk != -1:
-                    vector_data.extend(
-                        (current_blk, current_val)
-                    )
-
-                current_blk = blk
-                current_val = 0
-
-            current_val |= (1 << rem)
-
-        if current_blk != -1:
-            vector_data.extend(
-                (current_blk, current_val)
-            )
-
-        return array.array('Q', vector_data)
-
-    def find_pivot_and_reduce(self, vector: array.array) -> Tuple[array.array, Optional[int]]:
-        while len(vector) > 0:
-            last_blk_idx: int = vector[-2]
-            last_blk_val: int = vector[-1]
-            if last_blk_val == 0:
-                vector.pop()
-                vector.pop()
-                continue
-            high_bit: int = last_blk_val.bit_length() - 1
-            pivot: int = (last_blk_idx << 6) + high_bit
-            if pivot in self.candidate_map:
-                start, length = self.candidate_map[pivot]
-                vector = self.xor_with_candidate(vector, self.candidate_data, start, length)
+                if e not in g_edges:
+                    return {}
+                eid = self.eid_count
+                edge_to_idx[e] = eid
+                eid_to_edge[eid] = e
+                self.eid_count += 1
+            blk = eid >> shift
+            bit = 1 << (eid & mask)
+            nv = vec.get(blk, 0) ^ bit
+            if nv:
+                vec[blk] = nv
             else:
-                return vector, pivot
-        return vector, None
+                vec.pop(blk, None)
 
-    def xor_with_candidate(self, v1: array.array, pool: array.array, start: int, length: int) -> array.array:
-        res_list: List[int] = []
-        i: int = 0
-        j: int = 0
-        len1: int = len(v1)
-        len2: int = length
-        while i < len1 and j < len2:
-            b1: int = v1[i]
-            b2: int = pool[start + j]
-            if b1 < b2:
-                res_list.extend((b1, v1[i + 1]))
-                i += 2
-            elif b1 > b2:
-                res_list.extend((b2, pool[start + j + 1]))
-                j += 2
-            else:
-                new_val: int = v1[i + 1] ^ pool[start + j + 1]
-                if new_val:
-                    res_list.extend((b1, new_val))
-                i += 2
-                j += 2
-        if i < len1:
-            res_list.extend(v1[i:])
-        if j < len2:
-            res_list.extend(pool[start + j : start + len2])
-        return array.array('Q', res_list)
+        return vec
+
+    def find_pivot_and_reduce(self, vec: Dict[int, int]) -> Tuple[Dict[int, int], Optional[int]]:
+        cand_map = self.candidate_map
+        shift = self.block_shift
+        while vec:
+            max_blk = max(vec)
+            pivot = (max_blk << shift) + vec[max_blk].bit_length() - 1
+            basis_items = cand_map.get(pivot)
+            if basis_items is None:
+                return vec, pivot
+            for blk, bval in basis_items:
+                nv = vec.get(blk, 0) ^ bval
+                if nv:
+                    vec[blk] = nv
+                else:
+                    vec.pop(blk, None)
+        return vec, None
 
     def check_independent(self, cyc: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]) -> bool:
-        # 用真实边集 cyc[1] 判断；eids_to_vector 内部已校验简单环/路径边数并重新映射
         if not isinstance(cyc, tuple) or len(cyc) != 3 or not cyc[1]:
             return False
-        vector: array.array = self.eids_to_vector(cyc)
-        vec_copy: array.array = array.array('Q', vector)
-        _, pivot = self.find_pivot_and_reduce(vec_copy)
+        vec = self.eids_to_vector(cyc)
+        if not vec:
+            return False
+        _, pivot = self.find_pivot_and_reduce(vec)
         return pivot is not None
 
     def add_candidate(self, cyc: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]) -> Optional[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
-        if not isinstance(cyc, tuple) or len(cyc) != 3:
+        if not isinstance(cyc, tuple) or len(cyc) != 3 or not cyc[1]:
             return None
-        if not cyc[1]:  # 用真实边集判断，不再用 cyc[0]
+        vec = self.eids_to_vector(cyc)
+        if not vec:
             return None
-        vector: array.array = self.eids_to_vector(cyc)
-        reduced_vector, pivot = self.find_pivot_and_reduce(vector)
-
+        reduced_vec, pivot = self.find_pivot_and_reduce(vec)
         if pivot is not None:
-            start_idx: int = len(self.candidate_data)
-            length: int = len(reduced_vector)
-            self.candidate_data.extend(reduced_vector)
-            self.candidate_map[pivot] = (start_idx, length)
+            self.candidate_map[pivot] = tuple(reduced_vec.items())
             self.valid_basis.append(cyc)
             return cyc
         return None
@@ -1747,57 +1417,6 @@ class CascadeWeightManager:
                   f"有热度的边数: {len(self.edge_freq)}")
 
     # ============================================================
-    # 核心排序实现：只按边频率排序（直接使用三元组）
-    # ============================================================
-    def sort_candidates(self) -> List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
-        """根据包含未覆盖边的冷热程度排序（自动冷热切换）"""
-        if not self.candidates:
-            return []
-
-        self._build_heat_map()
-
-        # 计算每个环的权重（基于未覆盖边的频率）
-        cycle_weight_list = []
-        for c in self.candidates:
-            n_len = len(c[2])          # 节点数
-            weight = 0
-            for edge in c[1]:          # 边集合
-                if edge in self.new_edges:
-                    weight += self.edge_freq.get(edge, 0)
-            cycle_weight_list.append(((n_len, weight), c))
-
-        # 自动冷热切换排序
-        if self.descending_weight:
-            # 热边优先：长度升序 → 权重降序
-            cycle_weight_list.sort(key=lambda x: (x[0][0], -x[0][1]))
-            sort_type = "热边优先"
-        else:
-            # 冷边优先：长度升序 → 权重升序
-            cycle_weight_list.sort(key=lambda x: (x[0][0], x[0][1]))
-            sort_type = "冷边优先"
-
-        # 按长度分桶（可选）
-        buckets = defaultdict(list)
-        for _, cycle in cycle_weight_list:
-            buckets[len(cycle[2])].append(cycle)
-
-        self.sort_candidates_list = []
-        for len_key in sorted(buckets.keys()):
-            self.sort_candidates_list.extend(buckets[len_key])
-
-        Debug.info(f"  [{sort_type}排序] 完成，环数: {len(self.sort_candidates_list)}")
-        return self.sort_candidates_list
-
-    # ============================================================
-    # 静态排序入口：自动冷热切换（直接使用三元组）
-    # ============================================================
-    @staticmethod
-    def final_dimension_sort(global_edges, candidates) -> List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
-        wm = CascadeWeightManager(global_edges, candidates)
-        return wm.sort_candidates()
-
-
-    # ============================================================
     # CSR 排序（静态）—— 从真实边集重新映射 EID，保证 pivot 正确
     # ============================================================
     @staticmethod
@@ -1825,98 +1444,6 @@ class CascadeWeightManager:
 
         Debug.info(f"[CSR排序] 耗时 {time.time()-t_start:.2f}s，环数: {len(result)}")
         return result
-
-    # ============================================================
-    # BigInt 排序（静态）—— 从真实边集重新映射 EID，保证 pivot 正确
-    # ============================================================
-    @staticmethod
-    def final_BigInt_dimension_sort(global_edges, candidates) -> List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
-        t_start = time.time()
-
-        # ✅ 统一 EID 空间
-        normalized_edges = sorted((min(u, v), max(u, v)) for u, v in global_edges if u != v)
-        edge_to_eid: Dict[Tuple[int, int], int] = {edge: i for i, edge in enumerate(normalized_edges)}
-
-        cyc_with_pivot = []
-        for cyc in candidates:
-            # ✅ 用 cycle[1] 重新映射
-            eids = {
-                edge_to_eid[(min(u, v), max(u, v))]
-                for u, v in cyc[1]
-                if (min(u, v), max(u, v)) in edge_to_eid
-            }
-            if eids:
-                pivot = max(eids)
-                cyc_with_pivot.append((cyc, pivot))
-
-        # 统计主元频率
-        pivot_freq = defaultdict(int)
-        for _, pivot in cyc_with_pivot:
-            pivot_freq[pivot] += 1
-
-        scored = []
-        for cyc, pivot in cyc_with_pivot:
-            scored.append((len(cyc[2]), pivot_freq[pivot], pivot, cyc))
-
-        scored.sort(key=lambda x: (x[0], -x[1], -x[2]))
-        result = [cyc for _, _, _, cyc in scored]
-
-        Debug.info(f"[BigInt排序] 耗时 {time.time()-t_start:.2f}s，环数: {len(result)}")
-        return result
-
-
-
-# ==========================================
-# 终极单维流程调用包 (Single-Dim Pipeline Wrapper)
-# ==========================================
-class SingleDimensionCycleReducer:
-    """单环长维度消元器：historical_basis 只作初始状态，消元只发生在 run_reduction()。"""
-
-    def __init__(
-        self,
-        global_edges,
-        candidates,        # 三元组列表，须同一环长
-        global_target_rank: int,
-        historical_basis=None,   # 三元组列表
-    ):
-        self.global_edges = {(min(u, v), max(u, v)) for u, v in global_edges if u != v}
-        self.global_target_rank = global_target_rank
-        self.candidates = list(dict.fromkeys(candidates))
-        self.historical_basis = list(dict.fromkeys(historical_basis or []))
-        self.weight_manager = CascadeWeightManager(self.global_edges, self.candidates)
-        self.sorted_cycles = self.weight_manager.sort_candidates()
-        self.reducer = BlockwiseCycleReducer(self.global_edges, [])
-        self.valid_basis: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
-        for c in self.sorted_cycles[0: min(self.global_target_rank, len(self.sorted_cycles))]:
-            add_cyc = self.reducer.add_candidate(c)
-            if add_cyc:
-                self.valid_basis.append(add_cyc)
-        self.candidates_sorted = sorted(list(set(self.valid_basis))) + sorted(list(set(self.candidates) - set(self.sorted_cycles[0: min(self.global_target_rank, len(self.sorted_cycles))])), key=lambda x: len(x))
-
-    def run_reduction(self) -> Tuple[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]], bool]:
-        # =================================================================
-        # 🚀 降维打击开光：直接在心脏植入CSR极速引擎！
-        self.valid_basis, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-            global_edges=self.global_edges,
-            candidates=self.candidates_sorted,
-            global_target_rank=self.global_target_rank
-        )
-
-        if len(self.valid_basis) >= self.global_target_rank:
-            Debug.fuse(f"[沙盒急停] 局部基底数({len(self.valid_basis)}) 已达满秩上限，即刻熔断")
-            
-        return self.valid_basis, len(self.valid_basis) >= self.global_target_rank
-
-
-    @staticmethod
-    def _final_incremental_reduction(global_edges, candidates, global_target_rank, historical_basis=None):
-        reducer = SingleDimensionCycleReducer(
-            global_edges=global_edges,
-            candidates=candidates,
-            global_target_rank=global_target_rank,
-            historical_basis=historical_basis,
-        )
-        return reducer.run_reduction()
 
 
 # ==========================================
@@ -2030,10 +1557,6 @@ class CSRBlackholeDevourer:
     def update_pending(self, new_pending) -> int:
         return self.state.update_pending(new_pending)
 
-    # ---------- 直接使用 cycle[1] 获取边集 ----------
-    def _get_cycle_edges(self, cycle: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]) -> FrozenSet[Tuple[int, int]]:
-        return cycle[1]
-
     def _render_progress(self):
         if not self.enable_progress_bar:
             return
@@ -2047,29 +1570,6 @@ class CSRBlackholeDevourer:
         bh_icon = "⚫" if self.state.is_blackhole_active else "○"
         msg = f"{self.engine_name} {mode_name} | 基底: {len(self.state.valid_basis)} {bh_icon}"
         Debug.progress(msg, processed, total)
-    
-
-    @staticmethod
-    def _compute_blackhole(edges: Set[Tuple[int, int]],
-                           nodes: Set[int],
-                           basis_edges_list: List[FrozenSet[Tuple[int, int]]]):
-        local_basis_count = sum(1 for bes in basis_edges_list if bes.issubset(edges))
-        parent = {n: n for n in nodes}
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-        comps = len(nodes)
-        for u, v in edges:
-            ru, rv = find(u), find(v)
-            if ru != rv:
-                parent[ru] = rv
-                comps -= 1
-        rank = len(edges) - len(nodes) + comps
-        is_closed = (local_basis_count >= rank) and (comps == 1)
-        return is_closed, rank, comps, local_basis_count
-
     # ---------- 前置路由（统一接口） ----------
     def _handle_probe(self):
         state = self.state
@@ -2107,7 +1607,8 @@ class CSRBlackholeDevourer:
 
         # 切片
         state.pending_cycles = sorted(state.pending_cycles, key=lambda x: len(x[1]))
-        batch_size = min(max(self.global_target_rank // 10, 1), len(state.pending_cycles))
+        divisor = max(3, min(10, len(state.pending_cycles) // max(self.global_target_rank, 1)))
+        batch_size = min(max(self.global_target_rank // divisor, 1), len(state.pending_cycles))
         batch = state.pending_cycles[:batch_size]
         remaining = state.pending_cycles[batch_size:]
 
@@ -2249,214 +1750,6 @@ class CSRBlackholeDevourer:
         state._reserved_cycles = []
         self.switch_mode(self.Mode.STANDARD_PROBE)
         Debug.elimination("  🔍 预消元结束 → 返回常规探测重新分层")
-
-        
-    # ---------- 自适应探测 ----------
-    def _adaptive_probe_logic(self,
-                              inner_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]],
-                              mid_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]],
-                              outer_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]],
-                              cycle_to_item: Dict[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]], Tuple[int, Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]],
-                              remaining: List[Tuple[int, Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]]):
-        state = self.state
-        if state is None:
-            return
-
-        p0 = deque(cycle_to_item[c] for c in inner_cycles)
-        p1 = deque(cycle_to_item[c] for c in mid_cycles)
-        p2 = deque(cycle_to_item[c] for c in outer_cycles)
-
-        def handle(cyc: Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]) -> bool:
-            if len(state.valid_basis) >= self.global_target_rank:
-                return False
-            if state.is_blackhole_active and cyc[1].issubset(state.blackhole_edges):
-                return False
-            added = self.reducer.add_candidate(cyc)
-            if added is not None:
-                edges = added[1]
-                if edges:
-                    state.add_basis(added, edges)
-                    return True
-                else:
-                    state.failed_cycles.append(cyc)
-                    return False
-            else:
-                state.failed_cycles.append(cyc)
-                return False
-
-        def current_basis_edges():
-            if state.valid_basis_edges:
-                return set().union(*state.valid_basis_edges)
-            return set()
-
-        def current_basis_nodes():
-            nodes = set()
-            for edges in state.valid_basis_edges:
-                for u, v in edges:
-                    nodes.add(u); nodes.add(v)
-            return nodes
-
-        def phase2_residual_mining(trigger_edges: FrozenSet[Tuple[int, int]]) -> bool:
-            nonlocal p0, p1
-            local_edges = current_basis_edges()
-            local_edges.update(trigger_edges)
-            local_nodes = current_basis_nodes()
-            for u, v in trigger_edges:
-                local_nodes.add(u); local_nodes.add(v)
-
-            is_closed, local_rank, comps, local_basis_count = self._compute_blackhole(
-                local_edges, local_nodes, state.valid_basis_edges
-            )
-            if is_closed:
-                return True
-
-            active_new_edges = set(trigger_edges)
-            while True:
-                still_p1 = deque()
-                p1_to_p0 = []
-                for pivot, c in p1:
-                    if c[1].issubset(local_edges):
-                        p1_to_p0.append(c)
-                    else:
-                        still_p1.append((pivot, c))
-                p1 = still_p1
-                p1_to_p0.sort(key=lambda c: len(c[2]))
-
-                p1_added_edges = set()
-                for c in p1_to_p0:
-                    if handle(c):
-                        p1_added_edges.update(c[1])
-                        local_basis_count += 1
-                        if local_basis_count >= local_rank and comps == 1:
-                            is_closed = True
-                            break
-                if is_closed:
-                    break
-
-                wake_up_edges = set(active_new_edges)
-                wake_up_edges.update(p1_added_edges)
-                if not wake_up_edges:
-                    break
-
-                still_p0 = deque()
-                new_p0 = []
-                for pivot, c in p0:
-                    if c[1] & wake_up_edges:
-                        new_p0.append(c)
-                    else:
-                        still_p0.append((pivot, c))
-                p0 = still_p0
-                new_p0.sort(key=lambda c: len(c[2]))
-
-                active_new_edges.clear()
-                for c in new_p0:
-                    if handle(c):
-                        active_new_edges.update(c[1])
-                        local_edges.update(c[1])
-                        for u, v in c[1]:
-                            local_nodes.add(u); local_nodes.add(v)
-                        _closed, local_rank, comps, local_basis_count = self._compute_blackhole(
-                            local_edges, local_nodes, state.valid_basis_edges
-                        )
-                        if _closed:
-                            is_closed = True
-                            break
-                if is_closed:
-                    break
-                if not active_new_edges:
-                    break
-            return is_closed
-
-        while (p0 or p1 or p2) and len(state.valid_basis) < self.global_target_rank:
-            total_pending = len(p0) + len(p1) + len(p2)
-            rank_gap = self.global_target_rank - len(state.valid_basis)
-
-            if total_pending <= rank_gap:
-                all_sprint = list(p1) + list(p2) + list(p0)
-                p1.clear(); p2.clear(); p0.clear()
-                for pivot, cyc in all_sprint:
-                    if len(state.valid_basis) >= self.global_target_rank:
-                        break
-                    handle(cyc)
-                break
-
-            if not p0 and not p1:
-                for pivot, cyc in list(p2):
-                    if len(state.valid_basis) >= self.global_target_rank:
-                        break
-                    handle(cyc)
-                p2.clear()
-                break
-
-            is_local_closed, _, _, _ = self._compute_blackhole(
-                current_basis_edges(), current_basis_nodes(), state.valid_basis_edges
-            )
-            if is_local_closed:
-                p0.clear()
-
-            trigger_edges = set()
-            p1_to_p2s = {}
-            for _, c1 in p1:
-                for _, c2 in p2:
-                    if c1[1] & c2[1]:
-                        key = (c1, frozenset(c1[1]))
-                        if key not in p1_to_p2s:
-                            p1_to_p2s[key] = []
-                        p1_to_p2s[key].append(c2)
-
-            if p1_to_p2s:
-                best_key = max(p1_to_p2s.keys(), key=lambda k: (len(p1_to_p2s[k]), -len(k[0])))
-                linked_p2s = p1_to_p2s[best_key]
-                linked_p2s.sort(key=lambda c: len(c[2]))
-
-                p1_target = None
-                for pivot, c in p1:
-                    if c == best_key[0] and frozenset(c[1]) == best_key[1]:
-                        p1_target = (pivot, c)
-                        break
-                if p1_target:
-                    p1.remove(p1_target)
-                    if handle(p1_target[1]):
-                        trigger_edges.update(p1_target[1][1])
-
-                linked_ids = {id(c) for c in linked_p2s}
-                p2 = deque(x for x in p2 if id(x) not in linked_ids)
-                for c in linked_p2s:
-                    if handle(c):
-                        trigger_edges.update(c[1])
-            else:
-                if p2:
-                    basis_nodes = current_basis_nodes()
-                    p2_list = list(p2)
-                    p2_list.sort(key=lambda x: (len(set(x[1][2]) - basis_nodes), len(x[1][2])))
-                    target = p2_list[0]
-                    p2.remove(target)
-                    if handle(target[1]):
-                        trigger_edges.update(target[1][1])
-
-            if trigger_edges:
-                phase2_residual_mining(frozenset(trigger_edges))
-            elif p1:
-                basis_edges = current_basis_edges()
-                p1_list = list(p1)
-                p1_list.sort(key=lambda x: (-len(x[1][1] - basis_edges), len(x[1][2])))
-                target = p1_list[0]
-                p1 = deque(p1_list[1:])
-                if handle(target[1]):
-                    phase2_residual_mining(target[1][1])
-            elif p0:
-                target = p0.popleft()
-                if handle(target[1]):
-                    phase2_residual_mining(target[1][1])
-            else:
-                break
-
-        residual = list(p0) + list(p1) + list(p2)
-        combined_pending = residual + list(remaining)
-        if combined_pending:
-            self.update_pending(combined_pending)
-        else:
-            self.update_pending([])
 
     # ---------- 安全消元 ----------
     def _safe_elimination(self):
@@ -2656,55 +1949,6 @@ class CyclesAndPathsFinder:
     # =========================================================
     # 辅助函数（原样保留，仅作类内静态方法）
     # =========================================================
-
-    @staticmethod
-    def cycle_convert_eids_and_edges(
-        cycle: List[int],
-        adj: Dict[int, Set[int]],
-        edge_to_eid: Dict[Tuple[int, int], int]
-    ) -> Tuple[Set[int], Set[Tuple[int, int]], bool]:
-        """将一个节点环转换为边ID集合"""
-        eids_set = set()
-        edges_set = set()
-        edges_list: List[Tuple[int, int]] = []
-        cycle_set = set(cycle)
-        if len(cycle) < 3:
-            return eids_set, edges_set, False
-        else:
-            for node in sorted(cycle_set):
-                if len(cycle_set & adj[node]) < 2:
-                    return eids_set, edges_set, False
-        for node in sorted(cycle_set):
-            if len(cycle_set & adj[node]) >= 2:
-                node_neighbors = cycle_set & adj[node]
-                for neighbor in node_neighbors:
-                    if neighbor != node:
-                        edge = (min(node, neighbor), max(node, neighbor))
-                        if edge in edge_to_eid:
-                            edges_list.append(edge)
-        edges_list_count = Counter(edges_list)
-        count_sum = 0
-        count_list: List[int] = []
-        for edge, count in edges_list_count.items():
-            count_list.append(count)
-            count_sum += count
-        count_list_count = Counter(count_list)
-        num_count_list: List[int] = []
-        for count_one, count in count_list_count.items():
-            if count == len(cycle):
-                num_count_list.append(count_one)
-        count = 0
-        if len(num_count_list) == 1:
-            count = num_count_list[0]
-        for edge, edge_count in edges_list_count.items():
-            if edge_count == count:
-                edges_set.add(edge)
-        for edge in edges_set:
-            if edge in edge_to_eid:
-                eids_set.add(edge_to_eid[edge])
-        if count_sum == len(cycle) * count:
-            return eids_set, edges_set, True
-        return eids_set, edges_set, False
 
     @staticmethod
     def extract_chord_set(global_edges: Set[Tuple[int, int]]):
@@ -3188,115 +2432,6 @@ class CyclesAndPathsFinder:
                 yield True, list(cycles_basis)
 
 
-    # =========================================================
-    # 生成器：6-环 / 6-路径
-    # =========================================================
-
-    @staticmethod
-    def find_six_cycles_and_paths(
-        global_edges: Set[Tuple[int, int]],
-        chord_edges: Optional[Set[Tuple[int, int]]] = None,
-        choice: Optional[str] = None,
-        adj: Optional[Dict[int, Set[int]]] = None,
-        edge_to_eid: Optional[Dict[Tuple[int, int], int]] = None,
-        global_target_rank: Optional[int] = None,
-    ) -> Generator[Tuple[bool, List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]], None, None]:
-        """生成所有长度为6的无弦环（True）或无弦路径（False）"""
-        start_time = time.time()
-        normalized = {(min(u, v), max(u, v)) for u, v in global_edges if u != v}
-        chords = chord_edges if chord_edges is not None else normalized
-        if adj is None or edge_to_eid is None or global_target_rank is None:
-            data_init = DataInitialization(global_edges)
-            adj = adj or data_init.adj
-            edge_to_eid = edge_to_eid or data_init.edge_to_eid
-            global_target_rank = global_target_rank or data_init.target_rank
-
-        Debug.info(f"🚀 find_six_cycles_and_paths 启动 | 边数: {len(normalized)}, 弦边数: {len(chords)}, 选择: {choice}")
-        count = 0
-
-        cycles_basis: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
-        paths_basis: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
-        mid_paths_set: Set[Tuple[Tuple[int, int], Tuple[int, ...]]] = set()
-        target_len = 10
-        node_to_paths_frozenset_mapping: Dict[int, Set[FrozenSet[int]]] = defaultdict(set)
-        endpoints_set: Set[Tuple[int, int]] = set()
-
-        # 1. 构建全量无弦 6 节点路径 mid_paths_set
-        for u, v in normalized:
-            unique_neighbors_u = adj[u] - (adj[u] & adj[v])
-            unique_neighbors_v = adj[v] - (adj[u] & adj[v])
-            for node in unique_neighbors_u:
-                endpoints_set.add((min(v, node), max(v, node)))
-            for node in unique_neighbors_v:
-                endpoints_set.add((min(u, node), max(u, node)))
-            for u_neighbor, v_neighbor in itertools.product(unique_neighbors_u, unique_neighbors_v):
-                endpoint1, endpoint2 = (min(u_neighbor, v_neighbor), max(u_neighbor, v_neighbor))
-                if (endpoint1, endpoint2) not in normalized:
-                    endpoints_set.add((endpoint1, endpoint2))
-                    mid_paths_set.add(((endpoint1, endpoint2), tuple(sorted([u, v]))))
-                    node_to_paths_frozenset_mapping[endpoint1].add(frozenset([u, v]))
-                    node_to_paths_frozenset_mapping[endpoint2].add(frozenset([u, v]))
-
-
-        if choice == "path":
-            # 6 路径 = 4 路径 + 非共同两节点路径（对称差）
-            for endpoints, midpoints in mid_paths_set:
-                if (min(midpoints), max(midpoints)) not in chords:
-                    continue
-                paths_a = node_to_paths_frozenset_mapping[endpoints[0]]
-                paths_b = node_to_paths_frozenset_mapping[endpoints[1]]
-                for path_frozenset in (paths_a | paths_b) - (paths_a & paths_b):
-                    nodes = list(set(list(path_frozenset) + list(endpoints) + list(midpoints)))
-                    if len(set(nodes)) == 6:
-                        if CyclesAndPathsFinder.verify_chordless_path(nodes, adj):
-                            triplet = CyclesAndPathsFinder._make_triplet_inline(nodes, adj, edge_to_eid)
-                            if triplet is not None:
-                                paths_basis.append(triplet)
-                                count += 1
-                                if count >= global_target_rank * target_len:   # 只保留分批阈值
-                                    paths_basis, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-                                        global_edges=global_edges,
-                                        candidates=list(set(paths_basis)),
-                                        global_target_rank=global_target_rank,
-                                    )
-                                    if is_full:
-                                        yield False, list(paths_basis)
-                                        return
-                                    yield False, list(paths_basis)
-                                    count = 0
-            if paths_basis:
-                yield False, list(paths_basis)
-        else:
-            # 6 环 = 4 路径 + 共同两节点路径（交集）
-            for endpoints, midpoints in mid_paths_set:
-                if (min(midpoints), max(midpoints)) not in chords:
-                    continue
-                paths_a = node_to_paths_frozenset_mapping[endpoints[0]]
-                paths_b = node_to_paths_frozenset_mapping[endpoints[1]]
-                for path_frozenset in (paths_a & paths_b):
-                    nodes = list(set(list(path_frozenset) + list(endpoints) + list(midpoints)))
-                    if len(set(nodes)) == 6:
-                        if CyclesAndPathsFinder.verify_chordless_cycle(nodes, adj):
-                            triplet = CyclesAndPathsFinder._make_triplet_inline(nodes, adj, edge_to_eid)
-                            if triplet is not None:
-                                cycles_basis.append(triplet)
-                                count += 1
-                                if count >= global_target_rank * target_len:
-                                    cycles_basis, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-                                        global_edges=global_edges,
-                                        candidates=list(set(cycles_basis)),
-                                        global_target_rank=global_target_rank,
-                                    )
-                                    if is_full:
-                                        yield True, list(cycles_basis)
-                                        return
-                                    yield True, list(cycles_basis)
-                                    count = 0
-                                    
-            if cycles_basis:
-                yield True, list(cycles_basis)
-
-
 
 # ==========================================
 # 单维度环提取器 (DimensionCycleExtractor)
@@ -3310,7 +2445,10 @@ class DimensionCycleExtractor:
     def __init__(self, global_edges: Set[Tuple[int, int]], target_dim: int, history_cycles: Optional[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = None):
         self.global_edges = set((min(u, v), max(u, v)) for u, v in global_edges)
         self.target_dim = target_dim
-        
+        self.current_tree_basis: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
+        self.chord_edges: Set[Tuple[int, int]] = set()
+        self.tree_edges: Set[Tuple[int, int]] = set()
+        self.anchor_edges: Set[Tuple[int, int]] = set()
         # 外部传入的历史环基底，作为只读参考，避免直接对其重新赋值导致引用断裂
         self.history_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = history_cycles if history_cycles is not None else []
         self.history_cycles_set: Set[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = set(self.history_cycles)
@@ -3326,39 +2464,65 @@ class DimensionCycleExtractor:
         self.tree_basis = self.global_data_init.basis
         self.tree_basis_chordless = [cyc for cyc in self.tree_basis if StaticMethod.verify_chordless_cycle(cyc, self.global_adj)]
         self.tree_basis_chorded = [cyc for cyc in self.tree_basis if not StaticMethod.verify_chordless_cycle(cyc, self.global_adj)]
+        core_cycle_reducer = BlockwiseCycleReducer(global_edges, self.history_cycles)
+        for cycle in self.tree_basis:
+            if core_cycle_reducer.check_independent(cycle):
+                self.chord_edges.update(cycle[1])
+                self.current_tree_basis.append(cycle)
+            else:
+                self.tree_edges.update(cycle[1])
+        self.anchor_edges.update(self.chord_edges - self.tree_edges)
 
     def generate_target_cycles(self):
-        core_edges: Set[Tuple[int, int]] = set()
         if self.target_dim == 3:
+            if not len(self.history_cycles) == 0:
+                self.chord_edges = self.anchor_edges
             for is_cycle, target_cycles in CyclesAndPathsFinder.find_three_cycles_and_paths(self.global_edges, self.chord_edges, "cycle"):
                 self.history_cycles.extend(target_cycles)
                 self.history_cycles = list(set(self.history_cycles))
                 self.history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
                     self.global_edges, self.history_cycles, self.global_target_rank
                 )
-                if is_full:
+                if is_full or (self.global_target_rank - len(self.history_cycles)) < self.target_dim:
                     yield target_cycles
                     return
                 yield target_cycles
         elif self.target_dim == 4:
+            if not len(self.history_cycles) == 0:
+                self.chord_edges = self.anchor_edges
             for is_cycle, target_cycles in CyclesAndPathsFinder.find_four_cycles_and_paths(self.global_edges, self.chord_edges, "cycle"):
                 self.history_cycles.extend(target_cycles)
                 self.history_cycles = list(set(self.history_cycles))
                 self.history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
                     self.global_edges, self.history_cycles, self.global_target_rank
                 )
-                if is_full:
+                if is_full or (self.global_target_rank - len(self.history_cycles)) < self.target_dim:
                     yield target_cycles
                     return
                 yield target_cycles
         elif self.target_dim == 5:
+            if not len(self.history_cycles) == 0:
+                self.chord_edges = self.anchor_edges
             for is_cycle, target_cycles in CyclesAndPathsFinder.find_five_cycles_and_paths(self.global_edges, self.chord_edges, "cycle"):
                 self.history_cycles.extend(target_cycles)
                 self.history_cycles = list(set(self.history_cycles))
                 self.history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
                     self.global_edges, self.history_cycles, self.global_target_rank
                 )
-                if is_full:
+                if is_full or (self.global_target_rank - len(self.history_cycles)) < self.target_dim:
+                    yield target_cycles
+                    return
+                yield target_cycles
+        elif self.target_dim == 6:
+            if not len(self.history_cycles) == 0:
+                self.chord_edges = self.anchor_edges
+            for is_cycle, target_cycles in CyclesAndPathsFinder.find_five_cycles_and_paths(self.global_edges, self.chord_edges, "cycle"):
+                self.history_cycles.extend(target_cycles)
+                self.history_cycles = list(set(self.history_cycles))
+                self.history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
+                    self.global_edges, self.history_cycles, self.global_target_rank
+                )
+                if is_full or (self.global_target_rank - len(self.history_cycles)) < self.target_dim:
                     yield target_cycles
                     return
                 yield target_cycles
@@ -3418,6 +2582,101 @@ class DimensionCycleExtractor:
 
 
 
+
+# ==========================================
+# 4. 高维图边启动加载器 (High-Dimensional Edge Bootstrapper)
+# ==========================================
+class HighDimEdgeCycleReducer:
+    """
+    高维图边启动加载器 (High-Dimensional Edge Bootstrapper)
+    【三参数统一标准】：完全符合底层数据隔离与一次性全量初始化的原则，不保留中途状态。
+    【融合升级】：内部集成了基于 Triad(三元组) 的高维线图拓扑生成，以及完美的“字符串定长切片”降维防溢出机制。
+    """
+    def __init__(self, global_edges: Set[Tuple[int, int]], candidate_cycles: List[FrozenSet[int]], global_target_rank: int):
+        import time
+        import itertools
+        from collections import defaultdict
+        
+        # 1. 全局参数接收
+        self.global_edges = set((min(u, v), max(u, v)) for u, v in global_edges)
+        self.candidate_cycles = candidate_cycles
+        self.global_target_rank = global_target_rank
+
+        # 2. 用 4 环及以上的环（len >= 4）提取局部真实边集 (new_edges)
+        global_adj: Dict[int, Set[int]] = defaultdict(set)
+        for u, v in self.global_edges:
+            global_adj[u].add(v)
+            global_adj[v].add(u)
+
+        self.long_candidate_cycles = [c for c in self.candidate_cycles if len(c) >= 4]
+        self.new_edges = set()
+        for cycle_nodes in self.long_candidate_cycles:
+            for u in cycle_nodes:
+                for v in global_adj[u]:
+                    if v in cycle_nodes and u < v:
+                        self.new_edges.add((u, v))
+
+        # 3. 延迟计算局部 DataInitialization（仅 run_reduction 需要时再初始化）
+        self.local_data_init = None
+        self.local_target_rank = 0
+
+        # 4. 构建局部邻接表
+        self.adj: Dict[int, Set[int]] = defaultdict(set)
+        for u, v in self.new_edges:
+            self.adj[u].add(v)
+            self.adj[v].add(u)
+
+        # 5. 【高维防撞核心】：计算统一的节点补零长度 (pad_len)
+        self.original_node_len = 0
+        for cycle_nodes in self.candidate_cycles:
+            for node in cycle_nodes:
+                self.original_node_len = max(self.original_node_len, len(str(node)))
+        # 如果图为空，给个默认值防止报错
+        if self.original_node_len == 0:
+            self.original_node_len = 1
+
+        # 6. 执行高维转换 (生成 self.high_edges 和 self.high_cycles)
+        self._generate_high_universe()
+
+    def _make_hd_node(self, u: int, v: int) -> int:
+        """【完美字符串序列化】：将两个节点格式化为定长字符串并拼接为大整数"""
+        u_str = f"{min(u, v):0{self.original_node_len}d}"
+        v_str = f"{max(u, v):0{self.original_node_len}d}"
+        return int(u_str + v_str)
+
+    def _generate_high_universe(self):
+        """先用无弦 3-路径生成全量高维边，再用 >=4 环内部边两两组合过滤"""
+        import itertools
+        self.high_edges = set()
+        self.high_cycles = set()
+        if not self.new_edges:
+            return
+
+        raw_high_edges = set()
+        for u, v in self.new_edges:
+            hd_uv = self._make_hd_node(u, v)
+            for w in self.adj[u] - self.adj[v]:
+                if w != v:
+                    hd_uw = self._make_hd_node(u, w)
+                    raw_high_edges.add((min(hd_uv, hd_uw), max(hd_uv, hd_uw)))
+            for w in self.adj[v] - self.adj[u]:
+                if w != u:
+                    hd_vw = self._make_hd_node(v, w)
+                    raw_high_edges.add((min(hd_uv, hd_vw), max(hd_uv, hd_vw)))
+
+        for cycle_nodes in self.long_candidate_cycles:
+            hd_cycle_nodes = [
+                self._make_hd_node(u, v)
+                for u in cycle_nodes
+                for v in self.adj[u]
+                if v in cycle_nodes and u < v
+            ]
+            for h1, h2 in itertools.combinations(hd_cycle_nodes, 2):
+                he = (min(h1, h2), max(h1, h2))
+                if he in raw_high_edges:
+                    self.high_edges.add(he)
+            if hd_cycle_nodes:
+                self.high_cycles.add(frozenset(hd_cycle_nodes))
 
 # ==========================================
 # 吞噬黑洞构建器 (Devouring Blackhole Builder)
@@ -3687,30 +2946,6 @@ class DevouringBlackholeBuilder:
     # =========================================================
 
     @classmethod
-    def _make_cycle(cls, eids: Iterable[int], edges: Iterable[Tuple[int, int]], nodes: Iterable[int]) -> Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]:
-        normalized_edges = frozenset((min(u, v), max(u, v)) for u, v in edges)
-        return frozenset(eids), normalized_edges, frozenset(nodes)
-
-    @classmethod
-    def _cycle_from_nodes(cls, nodes: Iterable[int], adj: Dict[int, Set[int]], edge_to_eid: Dict[Tuple[int, int], int]) -> Optional[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
-        """FrozenSet[int] 节点环 → Tuple 环"""
-        node_set = frozenset(nodes)
-        if len(node_set) < 3:
-            return None
-        edges = {(u, v) for u in node_set for v in adj.get(u, set()) if v in node_set and u < v}
-        if len(edges) != len(node_set):
-            return None
-        if any(len(adj.get(n, set()) & node_set) != 2 for n in node_set):
-            return None
-        eids = set()
-        for edge in edges:
-            eid = edge_to_eid.get(edge)
-            if eid is None:
-                return None
-            eids.add(eid)
-        return cls._make_cycle(eids, edges, node_set)
-
-    @classmethod
     def _normalize_cycle(cls, cycle) -> Optional[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
         """统一将输入环转换成 Tuple 三元组"""
         if isinstance(cycle, tuple) and len(cycle) == 3:
@@ -3733,10 +2968,6 @@ class DevouringBlackholeBuilder:
     @staticmethod
     def _normalize_edges(edges: Set[Tuple[int, int]]) -> Set[Tuple[int, int]]:
         return {(min(u, v), max(u, v)) for u, v in edges if u != v}
-
-    @staticmethod
-    def _normalize_edge(u: int, v: int) -> Tuple[int, int]:
-        return min(u, v), max(u, v)
 
     @staticmethod
     def _edges_to_cycles_mapping(global_edges: Set[Tuple[int, int]], global_tree_basis: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]
@@ -3774,15 +3005,6 @@ class DevouringBlackholeBuilder:
                 chord_edges.add(edge)
                 
         return chord_edges, tree_edges, eid_to_cycle, edges_to_cycles_eids_mapping
-
-    def _extract_edges_from_cycles(self, cycles: Iterable[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]) -> Set[Tuple[int, int]]:
-        """以真实 edge 集 cycle[1] 为权威"""
-        edges: Set[Tuple[int, int]] = set()
-        for cycle in cycles or []:
-            if isinstance(cycle, tuple) and len(cycle) == 3:
-                for u, v in cycle[1]:
-                    edges.add(self._normalize_edge(u, v))
-        return edges
 
     def generate_core_edges(self, candidates: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]) -> Tuple[Set[Tuple[int, int]], Set[Tuple[int, int]], Set[Tuple[int, int]], Set[Tuple[int, int]]]:
         """从候选环得到核心边集（加入连通性自愈机制）"""
@@ -3887,90 +3109,6 @@ class DevouringBlackholeBuilder:
         elapsed = time.time() - start_time
         Debug.info(f"[⏱️ 耗时] generate_core_edges: {elapsed:.4f} 秒, 汇总连通边集：{len(self.onion_edges)}")
         return self.core_edges, self.current_edges, self.blackhole_edges, self.onion_edges
-
-    def local_all_spanning_tree_cycles(
-        self,
-        root_node: int,
-    ) -> List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
-        """
-        以指定根节点构建生成树，返回基本回路三元组列表。
-
-        Args:
-            global_edges: 全局边集
-            root_node: 根节点
-
-        Returns:
-            基本回路列表
-        """
-        start_time = time.time()  # 计时开始
-
-        self.global_adj_list: Dict[int, List[int]] = defaultdict(list)
-        for u, v in self.global_edges:
-            self.global_adj_list[u].append(v)
-            self.global_adj_list[v].append(u)
-
-        # BFS 生成树
-        visited: Set[int] = set()
-        tree_edges: Set[Tuple[int, int]] = set()
-        non_tree_edges: Set[Tuple[int, int]] = set()
-
-        ordered_starts = [root_node] + [n for n in self.global_adj_list if n != root_node]
-        for start in ordered_starts:
-            if start in visited:
-                continue
-            queue = deque([(start, -1)])
-            visited.add(start)
-            while queue:
-                curr, parent = queue.popleft()
-                for nb in self.global_adj_list[curr]:
-                    if nb not in visited:
-                        visited.add(nb)
-                        edge = (min(curr, nb), max(curr, nb))
-                        tree_edges.add(edge)
-                        queue.append((nb, curr))
-                    elif nb != parent:
-                        edge = (min(curr, nb), max(curr, nb))
-                        if edge not in tree_edges:
-                            non_tree_edges.add(edge)
-
-        # 树邻接表
-        tree_adj: Dict[int, List[int]] = defaultdict(list)
-        for u, v in tree_edges:
-            tree_adj[u].append(v)
-            tree_adj[v].append(u)
-
-        # 构造基本回路
-        result = []
-        for u, v in non_tree_edges:
-            q: Any = deque([[u]])
-            vis = {u}
-            path: List[int] = []
-            while q:
-                p = q.popleft()
-                node = p[-1]
-                if node == v:
-                    path = p
-                    break
-                for nxt in tree_adj[node]:
-                    if nxt not in vis:
-                        vis.add(nxt)
-                        q.append(p + [nxt])
-
-            if not path:
-                continue
-
-            cycle_nodes = frozenset(path)
-            cycle_edges = frozenset(
-                {(min(path[i], path[i + 1]), max(path[i], path[i + 1]))
-                 for i in range(len(path) - 1)}
-                | {(min(u, v), max(u, v))}
-            )
-            cycle_eids = frozenset(self.global_edge_to_eid[e] for e in cycle_edges)
-            result.append((cycle_eids, cycle_edges, cycle_nodes))
-
-        elapsed = time.time() - start_time
-        Debug.info(f"[⏱️ 耗时] local_all_spanning_tree_cycles: {elapsed:.4f} 秒")
-        return result
 
     def run_localized_horton(
         self,
@@ -4150,70 +3288,6 @@ class DevouringBlackholeBuilder:
         Debug.info(f"📈 [环数量追踪 - 黑洞] 最终确认纯净无弦环总数: {len(final_basis)}")
         Debug.timing("get_blackhole_basis 完成", time.time() - start_time)
         return final_basis
-
-    def get_chorded_seeds_for_onion(
-        self,
-        candidates: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]],
-    ) -> Tuple[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]], Set[Tuple[int, int]]]:
-        """
-        【缺失维度侦测器】
-        当局部无弦环无法满秩时，寻找那些“占用了关键维度”的【有弦环】，
-        提取它们的边，作为触发洋葱生长的绝对精准种子点！
-        """
-        # 1. 提取当前候选环的局部边界
-        cycle_candidates = [cyc for cyc in candidates if len(cyc[2]) == len(cyc[1])]
-        local_edges = set()
-        for cyc in cycle_candidates:
-            local_edges.update(cyc[1])
-            
-        if not local_edges:
-            return [], set()
-            
-        local_data = DataInitialization(local_edges)
-        local_target_rank = local_data.target_rank
-        
-        reducer = BlockwiseCycleReducer(self.global_edges, cycle_candidates)
-        current_basis = list(reducer.valid_basis)
-        
-        if len(current_basis) >= local_target_rank:
-            return [], set()
-            
-        # 筛选出完全落在局部范围内的全局树基底
-        local_tree_cycles = []
-        for cyc in self.global_tree_basis:
-            if len(cyc[2]) == len(cyc[1]) and cyc[1].issubset(local_edges):
-                local_tree_cycles.append(cyc)
-                
-        # 核心：严格分为两大梯队
-        local_chordless = [cyc for cyc in local_tree_cycles if self._verify_chordless_cycle(cyc)]
-        local_chorded = [cyc for cyc in local_tree_cycles if not self._verify_chordless_cycle(cyc)]
-        
-        new_chordless_cycles = []
-        seed_edges = set()
-        
-        # 🥇 第一阶段：先无弦环！(尽最大可能用完美环填满空间)
-        for cyc in local_chordless:
-            if len(current_basis) >= local_target_rank:
-                break
-            added = reducer.add_candidate(cyc)
-            if added is not None:
-                current_basis.append(added)
-                new_chordless_cycles.append(added)
-                
-        # 🥈 第二阶段：再有弦环！(如果无弦环填不满，用有弦环测出缺失维度的坐标)
-        if len(current_basis) < local_target_rank:
-            for cyc in local_chorded:
-                if len(current_basis) >= local_target_rank:
-                    break
-                added = reducer.add_candidate(cyc)
-                if added is not None:
-                    current_basis.append(added)
-                    seed_edges.update(added[1])  # 提取其边缘作为洋葱生长的绝对种子！
-                    
-        if new_chordless_cycles or seed_edges:
-            Debug.info(f"🧩 局部维度侦测完成！捡漏无弦环 {len(new_chordless_cycles)} 个，锁定有弦环种子边 {len(seed_edges)} 条")
-            
-        return new_chordless_cycles, seed_edges
 
     def get_onion_basis(self) -> List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]:
         """洋葱式生长提取 (自适应形态：密集边界直接重构，稀疏断桥贪心延长)"""
@@ -4420,97 +3494,120 @@ class DevouringBlackholeBuilder:
             global_target_rank=self.global_target_rank
         )
         Debug.fuse(f"黑洞算法和洋葱算法最终返回 {len(final_result)} 个无弦环")
-        # =====================================================================
-        # 阶段三：高维枢纽树扩展
-        # =====================================================================
-        chordless_cycles_only = [cyc for cyc in final_result if self._verify_chordless_cycle(cyc)]
-        if chordless_cycles_only:
-            tree_basis_chordless: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
-            final_result_sorted = sorted(chordless_cycles_only, key=lambda x: len(x[2]))
-            nodes_length_list = [(node, len(self.global_adj[node])) for node in list(final_result_sorted[-1][2])]
-            sorted_nodes = sorted(nodes_length_list, key=lambda x: -x[1])
-            nodes_set: Set[int] = set(node for node, _ in sorted_nodes)
-            for node in nodes_set:
-                tree_basis_cycles = self.local_all_spanning_tree_cycles(node)
-                final_result.extend(tree_basis_cycles)
-                final_result = list(set(final_result))
-                final_result_chordless = [cyc for cyc in final_result if self._verify_chordless_cycle(cyc)]            
-                final_result, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-                    global_edges=self.global_edges,
-                    candidates=list(set(final_result_chordless)),
-                    global_target_rank=self.global_target_rank
-                )
-                if is_full:
-                    Debug.fuse(f"[BFS Hub Expansion] 枢纽扩展完成，最终返回 {len(final_result)} 个无弦环, 已达到全秩")
-                    elapsed = time.time() - start_time
-                    Debug.info(f"[⏱️ 耗时] get_more_long_cycles: {elapsed:.4f} 秒")
-                    return final_result
-                    
         if is_full:
             elapsed = time.time() - start_time
             Debug.info(f"[⏱️ 耗时] get_more_long_cycles: {elapsed:.4f} 秒")
             return final_result
-            
-        # =====================================================================
-        # 阶段四：Horton 弦环定位与精准扫尾 (最强闭合)
-        # =====================================================================
-        history_cycles = final_result
-        massive_candidate_pool = []
         
-        if not is_full:
-            core_reducer = BlockwiseCycleReducer(self.global_edges, history_cycles)
-            seed_nodes = set()
-            
-            # 1. 收集弦环提供的坐标诱饵
-            for cycle in self.tree_basis_chorded:
-                if core_reducer.add_candidate(cycle):
-                    for node in set(list(cycle[2])):
-                        if len(self.global_adj[node] & set(list(cycle[2]))) > 2:
-                            seed_nodes.add(node)
-                            
-            # 2. 🎯 将洋葱提取的终极坐标，一并喂给 Horton！
-            seed_nodes.update(onion_seed_nodes)
-            
-            if seed_nodes:
-                Debug.info(f"🚀 [Horton精准扫尾] 接收到弦环与洋葱坐标诱饵共 {len(seed_nodes)} 个节点，发动最终闭合！")
-                massive_candidate_pool = self.run_localized_horton(seed_nodes, history_cycles)
-                history_cycles.extend(massive_candidate_pool)
-                history_cycles = list(set(history_cycles))
 
-                history_cycles_chordless = [cyc for cyc in history_cycles if self._verify_chordless_cycle(cyc)]
-                history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-                global_edges=self.global_edges,
-                candidates=history_cycles_chordless,
-                global_target_rank=self.global_target_rank
-            )
-            Debug.info(f"🚀 [Horton扫尾结果] 已生成 {len(history_cycles)} 个无弦环，差额: {self.global_target_rank - len(history_cycles)}")
-        
+        # =====================================================================
+        # 阶段三 + 阶段四：高维枢纽树扩展 & Horton 弦边定位（基底更新即中断重来）
+        # =====================================================================
+        core_reducer = BlockwiseCycleReducer(self.global_edges, final_result)
+        tried_hub_nodes: Set[int] = set()
+        tried_chord_edges: Set[Tuple[int, int]] = set()
+        tried_56_chord_edges: Set[Tuple[int, int]] = set()
+        sorted_chorded = sorted(self.tree_basis_chorded, key=lambda c: len(c[2]))
+
+        while not is_full:
+            basis_updated = False
+            remaining_chord_edges: Set[Tuple[int, int]] = set()
+            for cycle in sorted_chorded:
+                if not core_reducer.check_independent(cycle):
+                    continue
+                cnodes = cycle[2]
+                cedges = cycle[1]
+                for u in cnodes:
+                    for v in (self.global_adj[u] & cnodes):
+                        if u < v and (u, v) not in cedges and (u, v) not in tried_chord_edges:
+                            remaining_chord_edges.add((u, v))
+
+            if remaining_chord_edges:
+                new_edges = remaining_chord_edges - tried_56_chord_edges
+                if new_edges:
+                    tried_56_chord_edges.update(new_edges)
+                    for finder in (
+                        CyclesAndPathsFinder.find_four_cycles_and_paths,
+                    ):
+                        for is_cycle, target_cycles in finder(
+                            self.global_edges,
+                            new_edges,
+                            "cycle",
+                            adj=self.global_adj,
+                            edge_to_eid=self.global_edge_to_eid,
+                            global_target_rank=self.global_target_rank,
+                        ):
+                            if is_cycle:
+                                for cyc in target_cycles:
+                                    if core_reducer.add_candidate(cyc):
+                                        final_result.append(cyc)
+                                        basis_updated = True
+                                        if len(final_result) >= self.global_target_rank:
+                                            is_full = True
+                                            break
+                            if is_full:
+                                break
+                        if is_full:
+                            break
+
+                if is_full:
+                    break
+
+                ce_adj: Dict[int, Set[int]] = defaultdict(set)
+                for u, v in remaining_chord_edges:
+                    ce_adj[u].add(v)
+                    ce_adj[v].add(u)
+                ce_vis: Set[int] = set()
+                ce_comps: List[Set[int]] = []
+                for start_u in ce_adj:
+                    if start_u in ce_vis:
+                        continue
+                    comp_nodes: Set[int] = {start_u}
+                    ce_vis.add(start_u)
+                    cq = deque([start_u])
+                    while cq:
+                        cu = cq.popleft()
+                        for cv in ce_adj[cu]:
+                            if cv not in ce_vis:
+                                ce_vis.add(cv)
+                                comp_nodes.add(cv)
+                                cq.append(cv)
+                    ce_comps.append(comp_nodes)
+
+                ce_comps.sort(key=lambda c: len(c), reverse=True)
+                for comp_nodes in ce_comps:
+                    for u in comp_nodes:
+                        for v in ce_adj[u]:
+                            if u < v:
+                                tried_chord_edges.add((u, v))
+                    prev_set = set(final_result)
+                    new_history = self.run_localized_horton(comp_nodes, final_result)
+                    if set(new_history) != prev_set:
+                        for nc in new_history:
+                            if nc not in prev_set:
+                                core_reducer.add_candidate(nc)
+                        final_result = new_history
+                        if len(final_result) >= self.global_target_rank:
+                            is_full = True
+                        basis_updated = True
+                        break
+
+            if not basis_updated:
+                break
+
+        history_cycles = final_result
+        Debug.info(f"🚀 [Horton扫尾结果] 已生成 {len(history_cycles)} 个无弦环，差额: {self.global_target_rank - len(history_cycles)}")
+
         elapsed = time.time() - start_time
         Debug.info(f"[⏱️ 耗时] get_more_long_cycles: {elapsed:.4f} 秒")
         return history_cycles
 
-    @staticmethod
-    def get_all_cycles(global_edges, candidates):
-        """统一入口"""
-        builder = DevouringBlackholeBuilder(global_edges=global_edges, candidates=candidates)
-        return builder.get_more_long_cycles() 
-
-
-
-import itertools
-import random
-from multiprocessing import Pool, cpu_count, Manager, Event, Lock
-import signal
-import sys
-import os
 
 # ==========================================
 # 主流程调用器 (Main Controller)
 # ==========================================
 class MainController:
-    """
-    主模块 (极简流水线 + 定向爆破 + 标准兜底版) - 重构去重版本
-    """
+    """主流程控制器：3–5 环增量提取、三级分流补全与最终满秩交付。"""
     def __init__(self, global_edges: Set[Tuple[int, int]], history_cycles: Optional[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]]] = None, history_cycles_len: Optional[List[int]] = None):
         self.global_edges = set((min(u, v), max(u, v)) for u, v in global_edges)
         self.data_init = DataInitialization(self.global_edges)
@@ -4525,51 +3622,127 @@ class MainController:
         self.tree_basis = self.data_init.basis
 
     @staticmethod
-    def generate_target_cycles_original(global_edges):
-        """生成基础环 (3-9环)"""
+    def generate_target_cycles_original(global_edges, controller: Optional["MainController"] = None):
+        """提取 3–5 环并增量消元，满秩或仅差 1 秩时提前退出。"""
         history_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
         is_full: bool = False
         # 抽离统一执行流程
         global_data_init = DataInitialization(global_edges)
         global_target_rank, global_adj = global_data_init.target_rank, global_data_init.adj
+        count_by_dim: Dict[int, int] = {}
 
-        for target_dim in range(3, 10):
+        for target_dim in range(3, 6):
             DimensionCycle = DimensionCycleExtractor(global_edges=global_edges, target_dim=target_dim, history_cycles=history_cycles)
             for target_cycles in DimensionCycle.generate_target_cycles():
                 history_cycles.extend(target_cycles)
-                history_cycles_set = set(history_cycles)
-                history_cycles = list(history_cycles_set)
-                history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-                    global_edges, history_cycles, global_target_rank
-                )
-                if is_full:
-                    return history_cycles, is_full
-            max_history_cycle_len = max(len(cyc) for cyc in history_cycles) if history_cycles else 0
-            if is_full:
-                return history_cycles, is_full
-            else:
-                if len(history_cycles) >= global_target_rank * 0.95 and not is_full:
-                    return history_cycles, is_full
-        return history_cycles, is_full
+            history_cycles = list(set(history_cycles))
+            history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
+                global_edges, history_cycles, global_target_rank
+            )
+            count_by_dim[target_dim] = len(history_cycles)
+            max_history_cycle_len = max(len(cyc[2]) for cyc in history_cycles) if history_cycles else 0
+            if is_full or (global_target_rank - len(history_cycles)) <= 1:
+                return history_cycles, is_full, target_dim
+        return history_cycles, is_full, 6
 
+
+    def _try_high_dim_horton_before_devourer(
+        self,
+        history_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]],
+    ) -> Tuple[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]], bool]:
+        """在进入吞噬类前：用 len>4 长环构造 high_edges，按 min_len+1（最高6环）生成高维新环并跑局部 Horton。"""
+        if not history_cycles:
+            return history_cycles, False
+
+        cand_fs = {c[2] for c in history_cycles if len(c[2]) >= 3}
+        if not cand_fs:
+            return history_cycles, False
+
+        gen_dim = min(len(c) for c in cand_fs) + 1
+        if gen_dim > 6:
+            return history_cycles, False
+
+        reducer = HighDimEdgeCycleReducer(self.global_edges, list(cand_fs), self.global_target_rank)
+        if not reducer.high_edges:
+            return history_cycles, False
+
+        cs = reducer.original_node_len
+        new_triplets = []
+        new_fs: Set[FrozenSet[int]] = set()
+        for batch in DimensionCycleExtractor(
+            global_edges=reducer.high_edges, target_dim=gen_dim, history_cycles=[]
+        ).generate_target_cycles():
+            for hc in batch:
+                s = "".join(str(n).zfill(cs * 2) for n in hc[2])
+                orig_nodes = frozenset(int(s[j:j + cs]) for j in range(0, len(s), cs))
+                if len(orig_nodes) == gen_dim and orig_nodes not in cand_fs and orig_nodes not in new_fs:
+                    t = CyclesAndPathsFinder._make_triplet_inline(
+                        list(orig_nodes), self.global_adj, self.global_edge_to_eid
+                    )
+                    if t and StaticMethod.verify_chordless_cycle(t, self.global_adj):
+                        new_fs.add(orig_nodes)
+                        new_triplets.append(t)
+
+        if not new_triplets:
+            return history_cycles, False
+
+        seed_nodes = {v for c in new_fs for v in c}
+        hb = DevouringBlackholeBuilder(self.global_edges, history_cycles)
+        horton_pool = hb.run_localized_horton(seed_nodes, history_cycles)
+        merged = list(set(history_cycles) | set(new_triplets) | set(horton_pool))
+        chordless = sorted(
+            [c for c in merged if StaticMethod.verify_chordless_cycle(c, self.global_adj)],
+            key=lambda c: len(c[2]),
+        )
+        return CSRBlackholeDevourer._final_incremental_reduction(
+            self.global_edges, chordless, self.global_target_rank
+        )
 
     # ==================== 主迭代逻辑 ====================
     def iterate_target_cycles(self):
-        """迭代生成目标长度的无弦环（并行增强版）"""
-        # 第一阶段：生成初始历史环（启用并行）
-        history_cycles, is_full = self.generate_target_cycles_original(self.global_edges)
-        max_history_cycle_len = max(len(cyc) for cyc in history_cycles) if history_cycles else 0
+        """按 3–5 环提取 → 三级分流（gap==1 / <=10% 高维 Horton / 吞噬黑洞）补全无弦环基。"""
+        # 第一阶段：提取 3–5 环并做增量消元
+        history_cycles, is_full, exit_dim = self.generate_target_cycles_original(self.global_edges, controller=self)
+        self._early_exit_dim = exit_dim
+        self._iter_is_full = is_full
         history_cycles_chordless = sorted(
-            [cyc for cyc in history_cycles if StaticMethod.verify_chordless_cycle(cyc, self.global_adj)], 
-            key=len
+            [cyc for cyc in history_cycles if StaticMethod.verify_chordless_cycle(cyc, self.global_adj)],
+            key=lambda cyc: len(cyc[2]),
         )
         history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
             self.global_edges, history_cycles_chordless, self.global_target_rank
         )
+        self._iter_is_full = is_full
         if is_full:
             yield from history_cycles
             return
         else:
+            gap = self.global_target_rank - len(history_cycles)
+            if gap == 1:
+                gap_reducer = BlockwiseCycleReducer(self.global_edges, history_cycles)
+                for c in self.tree_basis:
+                    if gap_reducer.check_independent(c):
+                        if StaticMethod.verify_chordless_cycle(c, self.global_adj):
+                            history_cycles.append(c)
+                            self._iter_is_full = True
+                            yield from history_cycles
+                            return
+                        cnodes = c[2]
+                        sub_edges = {(u, v) for u in cnodes for v in (self.global_adj[u] & cnodes) if u < v}
+                        sub_basis = DataInitialization(sub_edges, debug=False).basis
+                        for sc in sorted(sub_basis, key=lambda x: len(x[2])):
+                            if StaticMethod.verify_chordless_cycle(sc, self.global_adj) and gap_reducer.check_independent(sc):
+                                history_cycles.append(sc)
+                                self._iter_is_full = True
+                                yield from history_cycles
+                                return
+                        break
+            elif self.global_target_rank > 0 and gap <= 0.1 * self.global_target_rank:
+                history_cycles, is_full = self._try_high_dim_horton_before_devourer(history_cycles)
+                self._iter_is_full = is_full
+                if is_full:
+                    yield from history_cycles
+                    return
             DevouringBlackhole = DevouringBlackholeBuilder(self.global_edges, history_cycles)
             basis = DevouringBlackhole.get_more_long_cycles()
             history_cycles.extend(basis)
@@ -4577,11 +3750,14 @@ class MainController:
             history_cycles, is_full = CSRBlackholeDevourer._final_incremental_reduction(
                 self.global_edges, history_cycles, self.global_target_rank
             )
+            self._iter_is_full = is_full
             if is_full:
                 yield from history_cycles
                 return
             else:
                 yield from history_cycles
+
+
 
 
 
@@ -4593,25 +3769,29 @@ class MainController:
         Debug.section("MORE 进入")
         generated_basis = list(self.iterate_target_cycles())
         Debug.section(f"MORE iterate 返回 basis={len(generated_basis)}")
-        final_basis = []
-        for cycle in generated_basis:
-            if not isinstance(cycle, tuple) or len(cycle) != 3:
-                continue
-            if not cycle[1] or not cycle[2]:
-                continue
-            if StaticMethod.verify_chordless_cycle(cycle, self.global_adj):
-                final_basis.append(cycle)
-        final_basis = list(set(final_basis))
-
-        if len(final_basis) >= self.global_target_rank:
-            final_basis.sort(key=lambda cycle: len(cycle[2]))
-            final_basis, is_full = CSRBlackholeDevourer._final_incremental_reduction(
-                global_edges=self.global_edges,
-                candidates=final_basis,
-                global_target_rank=self.global_target_rank,
-            )
+        if getattr(self, "_iter_is_full", False):
+            final_basis = generated_basis
+            is_full = True
         else:
-            is_full = False
+            final_basis = []
+            for cycle in generated_basis:
+                if not isinstance(cycle, tuple) or len(cycle) != 3:
+                    continue
+                if not cycle[1] or not cycle[2]:
+                    continue
+                if StaticMethod.verify_chordless_cycle(cycle, self.global_adj):
+                    final_basis.append(cycle)
+            final_basis = list(set(final_basis))
+
+            if len(final_basis) >= self.global_target_rank:
+                final_basis.sort(key=lambda cycle: len(cycle[2]))
+                final_basis, is_full = CSRBlackholeDevourer._final_incremental_reduction(
+                    global_edges=self.global_edges,
+                    candidates=final_basis,
+                    global_target_rank=self.global_target_rank,
+                )
+            else:
+                is_full = False
 
         from collections import Counter
         dist = Counter(len(c[2]) for c in final_basis)
@@ -4640,10 +3820,10 @@ class MainController:
 # ==============================================================================
 
 def _load_edges(edges):
-    """统一加载边集：支持文件路径或 Set[Tuple[int, int]]。"""
+    """统一加载边集：支持文件路径或边集合（混合类型交由 IntPairBijectiveCodec 兜底映射）。"""
     if isinstance(edges, str):
         return set(StaticMethod.input_file_lines(edges))
-    return set((min(u, v), max(u, v)) for u, v in edges)
+    return set(edges)
 
 
 
@@ -4651,12 +3831,7 @@ def get_cycles_results(raw_edges):
     start_time = time.time()
     Debug.section("开始收集最终结果...")
 
-    codec = IntPairBijectiveCodec(set(raw_edges))
-
-    edges = set()
-    for u, neighbors in codec.relation_map.items():
-        for v in neighbors:
-            edges.add((min(u, v), max(u, v)))
+    edges, sorted_long_ints, long_int_to_orig = IntPairBijectiveCodec.build_long_int_mapping(raw_edges)
 
     controller = MainController(edges)
     final_basis = controller.get_more_long_cycles()
@@ -4667,9 +3842,8 @@ def get_cycles_results(raw_edges):
             continue
         real_nodes = set()
         for node in cyc[2]:
-            if isinstance(node, str):
-                node = codec.decode_to_value(node)
-            real_nodes.add(node)
+            long_int = sorted_long_ints[node]
+            real_nodes.add(long_int_to_orig[long_int])
         if real_nodes:
             real_cycles.append(real_nodes)
 
@@ -4687,9 +3861,9 @@ def chordless_cycle_basis(edges, output_file=None):
     纯 Python 满秩无弦环基 —— 顶点集合版。
 
     完全依赖三层实现：
-      - GraphDataEncoder  : 原始边 -> 大整数编码
-      - DataInitialization: 邻接表 / 目标秩 / 生成树基础环
-      - MainController    : 主环生成 + 反解回原始节点（get_cycles_results）
+      - IntPairBijectiveCodec: 原始边 -> 整数节点编码
+      - DataInitialization   : 邻接表 / 目标秩 / 生成树基础环
+      - MainController       : 主环生成 + 反解回原始节点（get_cycles_results）
 
     Args:
         edges: Set[Tuple[int, int]] 或 文件路径 (str)
@@ -4713,7 +3887,7 @@ def chordless_cycle_basis_edges(edges, output_file=None):
     """
     纯 Python 满秩无弦环基 —— 边集合版。
 
-    顶点集合由 MainController.get_cycles_results 提供，
+    顶点集合由全局函数 get_cycles_results 提供，
     再根据原始边集过滤出环内边。
 
     Args:
@@ -4747,9 +3921,12 @@ def chordless_cycle_basis_edges(edges, output_file=None):
 # 🚪 命令行入口
 # ==============================================================================
 if __name__ == "__main__":
-    import sys
+    if len(sys.argv) >= 2 and sys.argv[1] in ("-v", "--version"):
+        print(f"blackhole-diffusion {__version__}")
+        sys.exit(0)
 
     if len(sys.argv) < 2:
+        print(f"blackhole-diffusion v{__version__}")
         print("用法: python blackhole_diffusion.py <input_file> [output_file]")
         print("示例: python blackhole_diffusion.py edge007.txt out.txt")
         sys.exit(1)
@@ -4761,5 +3938,5 @@ if __name__ == "__main__":
     basis = chordless_cycle_basis(input_file, output_file)
     elapsed = time.perf_counter() - t0
 
-    print(f"✅ 完成: {len(basis)} 个无弦环, 最长环 {max(len(c) for c in basis) if basis else 0}, 耗时 {elapsed:.2f}s")
+    print(f"✅ [v{__version__}] 完成: {len(basis)} 个无弦环, 最长环 {max(len(c) for c in basis) if basis else 0}, 耗时 {elapsed:.2f}s")
 
