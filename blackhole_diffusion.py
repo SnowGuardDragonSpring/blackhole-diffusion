@@ -30,7 +30,7 @@ from typing import (
     Tuple,
 )
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 # ── 纯静默调试桩（对外发布版本零外部依赖，保持生产环境静默） ──
@@ -488,18 +488,25 @@ class IntPairBijectiveCodec:
 # ==========================================
 class StaticMethod:
     @staticmethod
-    def input_file_lines(input_file: str) -> List[Tuple[int, int]]:
-        """从文件读取边数据"""
-        with open(input_file, "r", encoding="utf-8", errors="ignore") as f:
-            raw_lines = [line.strip() for line in f if line.strip()]
-        parts_list = [parts for line in raw_lines for parts in [re.split(r"[,\s]+", line)] if len(parts) >= 2]
-        lines: List[Tuple[int, int]] = []
-        for parts in parts_list:
+    def input_file_lines(input_file: str) -> List[Tuple[Any, Any]]:
+        """从文件读取边数据（支持整数与字符串节点标签，自动跳过空行与 # 注释行）。"""
+        def _parse_node(token: str) -> Any:
             try:
-                u, v = int(parts[0]), int(parts[1])
-                lines.append((min(u, v), max(u, v)))
-            except (ValueError, IndexError):
-                continue
+                return int(token)
+            except ValueError:
+                return token
+
+        lines: List[Tuple[Any, Any]] = []
+        with open(input_file, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = re.split(r"[,\s]+", s)
+                if len(parts) < 2:
+                    continue
+                u, v = _parse_node(parts[0]), _parse_node(parts[1])
+                lines.append((u, v))
         return lines
 
 
@@ -3820,40 +3827,66 @@ class MainController:
 # ==============================================================================
 
 def _load_edges(edges):
-    """统一加载边集：支持文件路径或边集合（混合类型交由 IntPairBijectiveCodec 兜底映射）。"""
+    """统一加载边集：支持文件路径或任意边集合，原样交由 IntPairBijectiveCodec 编码归一化。"""
     if isinstance(edges, str):
-        return set(StaticMethod.input_file_lines(edges))
-    return set(edges)
+        return StaticMethod.input_file_lines(edges)
+    return list(edges)
 
 
-
-def get_cycles_results(raw_edges):
+def _run_encoded_pipeline(raw_edges):
+    """统一通过 IntPairBijectiveCodec 编码、MainController 求解并还原节点与边集合。"""
     start_time = time.time()
     Debug.section("开始收集最终结果...")
 
     edges, sorted_long_ints, long_int_to_orig = IntPairBijectiveCodec.build_long_int_mapping(raw_edges)
-
     controller = MainController(edges)
     final_basis = controller.get_more_long_cycles()
 
-    real_cycles = []
+    def _orig(idx: int):
+        return long_int_to_orig[sorted_long_ints[idx]]
+
+    vertex_cycles = []
+    edge_cycles = []
     for cyc in final_basis:
         if not cyc or len(cyc) < 3:
             continue
-        real_nodes = set()
-        for node in cyc[2]:
-            long_int = sorted_long_ints[node]
-            real_nodes.add(long_int_to_orig[long_int])
-        if real_nodes:
-            real_cycles.append(real_nodes)
+        real_nodes = {_orig(node) for node in cyc[2]}
+        if not real_nodes:
+            continue
+        real_edges = []
+        for u_idx, v_idx in cyc[1]:
+            ru, rv = _orig(u_idx), _orig(v_idx)
+            try:
+                real_edges.append((min(ru, rv), max(ru, rv)))
+            except TypeError:
+                real_edges.append((ru, rv) if (type(ru).__qualname__, str(ru)) <= (type(rv).__qualname__, str(rv)) else (rv, ru))
+        vertex_cycles.append(real_nodes)
+        edge_cycles.append(frozenset(real_edges))
 
     Debug.timing(
-        f"get_cycles_results 完成 | 共 {len(real_cycles)} 个环",
-        time.time() - start_time
+        f"get_cycles_results 完成 | 共 {len(vertex_cycles)} 个环",
+        time.time() - start_time,
     )
-    Debug.done(f"RESULT EXIT=01 共 {len(real_cycles)} 个环")
-    return real_cycles
+    Debug.done(f"RESULT EXIT=01 共 {len(vertex_cycles)} 个环")
+    return vertex_cycles, edge_cycles
 
+
+def get_cycles_results(raw_edges):
+    vertex_cycles, _ = _run_encoded_pipeline(raw_edges)
+    return vertex_cycles
+
+
+def _write_cycles(output_file: str, cycles, fmt) -> None:
+    def _safe_key(x):
+        return (type(x).__qualname__, str(x))
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        for cyc in cycles:
+            try:
+                ordered = sorted(cyc)
+            except TypeError:
+                ordered = sorted(cyc, key=_safe_key)
+            f.write(" ".join(fmt(item) for item in ordered) + "\n")
 
 
 def chordless_cycle_basis(edges, output_file=None):
@@ -3866,20 +3899,16 @@ def chordless_cycle_basis(edges, output_file=None):
       - MainController       : 主环生成 + 反解回原始节点（get_cycles_results）
 
     Args:
-        edges: Set[Tuple[int, int]] 或 文件路径 (str)
+        edges: Iterable[Tuple[Any, Any]] 或 文件路径 (str)
         output_file: 可选，输出文件路径（每行一个环，空格分隔顶点）
 
     Returns:
-        List[Set[int]] — 满秩无弦环基，每个环为原始节点集合
+        List[Set[Any]] — 满秩无弦环基，每个环为原始节点集合
     """
     raw = _load_edges(edges)
     result = get_cycles_results(raw)
-
     if output_file:
-        with open(output_file, 'w', encoding='utf-8') as f:
-            for cyc in result:
-                f.write(" ".join(map(str, sorted(cyc))) + "\n")
-
+        _write_cycles(output_file, result, str)
     return result
 
 
@@ -3887,33 +3916,20 @@ def chordless_cycle_basis_edges(edges, output_file=None):
     """
     纯 Python 满秩无弦环基 —— 边集合版。
 
-    顶点集合由全局函数 get_cycles_results 提供，
-    再根据原始边集过滤出环内边。
+    通过 IntPairBijectiveCodec 编码与 MainController 求解，
+    直接将环边反解回原始节点对，避免自环与混合类型排序异常。
 
     Args:
-        edges: Set[Tuple[int, int]] 或 文件路径 (str)
+        edges: Iterable[Tuple[Any, Any]] 或 文件路径 (str)
         output_file: 可选，输出文件路径（每行一个环，u-v 空格分隔）
 
     Returns:
-        List[FrozenSet[Tuple[int, int]]] — 满秩无弦环基，每个环为原始边集合
+        List[FrozenSet[Tuple[Any, Any]]] — 满秩无弦环基，每个环为原始边集合
     """
     raw = _load_edges(edges)
-    vertex_cycles = get_cycles_results(raw)
-
-    result = []
-    for cyc in vertex_cycles:
-        edge_set = frozenset(
-            (min(u, v), max(u, v))
-            for u, v in raw
-            if u in cyc and v in cyc
-        )
-        result.append(edge_set)
-
+    _, result = _run_encoded_pipeline(raw)
     if output_file:
-        with open(output_file, 'w', encoding='utf-8') as f:
-            for cyc in result:
-                f.write(" ".join(f"{u}-{v}" for u, v in sorted(cyc)) + "\n")
-
+        _write_cycles(output_file, result, lambda e: f"{e[0]}-{e[1]}")
     return result
 
 

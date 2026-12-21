@@ -226,8 +226,10 @@ class TestBlackholeDiffusion(unittest.TestCase):
 
     def test_mixed_and_special_node_types(self):
         """测试混合类型节点、含连字符/Unicode 字符串节点与元组节点"""
-        mixed_basis = chordless_cycle_basis({(1, "x"), ("x", 2), (2, 1), ("x", 1)})
-        self.assertEqual(mixed_basis, [{1, 2, "x"}])
+        self._assert_valid_chordless_basis(
+            {(1, "x"), ("x", 2), (2, 1), ("x", 1), (1, 1)},
+            expected_lens=[3],
+        )
         self._assert_valid_chordless_basis(
             {("a-1", "b-2"), ("b-2", "c--3"), ("c--3", "a-1")},
             expected_lens=[3],
@@ -263,6 +265,11 @@ class TestBlackholeDiffusion(unittest.TestCase):
             self.assertEqual(len(re_), 1)
             self.assertTrue(os.path.isfile(out_v))
             self.assertTrue(os.path.isfile(out_e))
+
+            str_inp = os.path.join(td, "str_in.txt")
+            with open(str_inp, "w", encoding="utf-8") as f:
+                f.write("# string edge file\nA B\nB C\nC A\n")
+            self.assertEqual(chordless_cycle_basis(str_inp), [{"A", "B", "C"}])
 
 
 if __name__ == "__main__":

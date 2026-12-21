@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.1.4] - 2026-12-21
+
+### Fixed / 修复
+- **String-Label File Input (`StaticMethod.input_file_lines`)**: Support string node labels and mixed-type node labels in edge files while skipping blank lines and `#` comments.
+  - 修复文本文件读取仅支持整数节点的限制，支持字符串标签与混合类型节点，并自动跳过空行与 `#` 注释行。
+- **Unified Codec Pipeline (`_run_encoded_pipeline` / `_write_cycles`)**: Route both `chordless_cycle_basis` and `chordless_cycle_basis_edges` through `IntPairBijectiveCodec` encoding/decoding, preventing self-loop leakage and mixed-type `TypeError` during edge extraction or file output.
+  - 统一顶点版与边集版 API 的编码/反解流程，修复混合类型节点及自环在边集接口和文件落盘时的边界问题。
+
 ## [0.1.3] - 2026-12-21
 
 ### Changed / 优化与整理
