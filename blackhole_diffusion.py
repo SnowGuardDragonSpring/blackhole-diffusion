@@ -30,7 +30,7 @@ from typing import (
     Tuple,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 # ── 纯静默调试桩（对外发布版本零外部依赖，保持生产环境静默） ──

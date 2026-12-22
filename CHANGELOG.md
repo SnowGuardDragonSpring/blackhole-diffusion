@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.2.1] - 2026-12-22
+
+### Fixed / 修复与加固
+- **Unified Entry Validation (`BlackholeBasis._is_valid_chordless_cycle`)**: Validate both full-graph chordlessness and single-component BFS connectivity at the `compress` entry point, ensuring chorded cycles and disconnected union pseudo-cycles are decomposed cleanly.
+  - 统一入口环校验 `_is_valid_chordless_cycle`，拦截并拆解带弦环及不连通环并集伪环。
+- **Safe Generator Default (`generate_large_cases.py`)**: Default output changed to `edge_large/` and require `--force` before clearing an existing directory.
+  - 生成脚本默认输出改为 `edge_large/`，需显式 `--force` 才允许清空覆盖。
+
+### Added / 新增
+- **Compression CI Regression Tests (`test/test_basic.py`)**: Expanded `test_basic.py` from 15 to 19 tests covering `BlackholeBasis`, `compress_chordless_cycle_basis`, `compress_chordless_cycle_basis_edges`, pseudo-cycle rejection, `rounds`, and parameterized filter gating.
+  - 在 `test/test_basic.py` 中新增 4 项压缩模块 CI 回归测试（共 19 项）。
+
 ## [0.2.0] - 2026-12-22
 
 ### Added / 新增
