@@ -4004,6 +4004,24 @@ class BlackholeBasis:
         tried_cycles, _ = MainController._try_high_dim_horton_before_devourer(self._edges, cand_triplets)
         return self._decode_triplets(tried_cycles, as_edges=as_edges, output_file=output_file)
 
+    def _is_valid_chordless_cycle(self, c) -> bool:
+        """统一入口校验：验证候选环在全图中严格无弦且为单连通分量（拒绝不连通伪环）。"""
+        if not c or len(c) < 3:
+            return False
+        if not StaticMethod.verify_chordless_cycle(c, self._adj):
+            return False
+        nodes = c[2]
+        start = next(iter(nodes))
+        visited = {start}
+        q = deque([start])
+        while q:
+            cur_n = q.popleft()
+            for nxt in self._adj.get(cur_n, ()):
+                if nxt in nodes and nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        return len(visited) == len(nodes)
+
     def compress(
         self,
         cycles,
@@ -4020,23 +4038,28 @@ class BlackholeBasis:
             return []
         cand_triplets = self._encode_triplets(cycles)
         init_triplets = self._encode_triplets(initial_basis) if initial_basis else None
+
+        # 统一入口校验：仅放行真无弦单连通环，带弦环或不连通伪环转入拆解池
+        valid_cands = [c for c in cand_triplets if self._is_valid_chordless_cycle(c)]
+        invalid_cands = [c for c in cand_triplets if not self._is_valid_chordless_cycle(c)]
+        valid_inits = [c for c in init_triplets if self._is_valid_chordless_cycle(c)] if init_triplets else None
+
         reduced_cycles, _, _, is_full = StaticMethod._final_incremental_reduction(
             self._edges,
-            cand_triplets,
+            valid_cands,
             self.target_rank,
-            initial_basis=init_triplets,
+            initial_basis=valid_inits,
         )
 
-        # 若外部传入的成形环基中存在带弦环（导致直接过滤后未满秩），对其诱导子图拆解出无弦环并补全满秩
+        # 若外部传入的成形环基中存在带弦环或不连通伪环（导致直接过滤后未满秩），对其诱导子图拆解出无弦环并补全满秩
         if not is_full and len(reduced_cycles) < self.target_rank:
             chorded_sub_edges: Set[Tuple[int, int]] = set()
-            for c in cand_triplets:
-                if len(c[1]) != len(c[2]):
-                    nodes_c = c[2]
-                    for u in nodes_c:
-                        for v in self._adj.get(u, ()):
-                            if v in nodes_c and u < v:
-                                chorded_sub_edges.add((u, v))
+            for c in invalid_cands:
+                nodes_c = c[2]
+                for u in nodes_c:
+                    for v in self._adj.get(u, ()):
+                        if v in nodes_c and u < v:
+                            chorded_sub_edges.add((u, v))
             decomposed_pool = list(reduced_cycles)
             if chorded_sub_edges:
                 decomposed_pool.extend(MainController(chorded_sub_edges).get_more_long_cycles())
@@ -4053,21 +4076,6 @@ class BlackholeBasis:
 
         ctrl = self.controller
         global_adj = ctrl.global_adj
-
-        def _is_true_chordless_cycle(c) -> bool:
-            if not StaticMethod.verify_chordless_cycle(c, global_adj):
-                return False
-            nodes = c[2]
-            start = next(iter(nodes))
-            visited = {start}
-            q = deque([start])
-            while q:
-                cur_n = q.popleft()
-                for nxt in global_adj.get(cur_n, ()):
-                    if nxt in nodes and nxt not in visited:
-                        visited.add(nxt)
-                        q.append(nxt)
-            return len(visited) == len(nodes)
 
         def _compress_one_round(cur_cycles, round_idx: int):
             if enable_filter:
@@ -4161,7 +4169,7 @@ class BlackholeBasis:
             for c in (list(cur_cycles) + extra_candidates):
                 if not c or len(c) < 3 or c[2] in seen_nodes:
                     continue
-                if _is_true_chordless_cycle(c):
+                if self._is_valid_chordless_cycle(c):
                     seen_nodes.add(c[2])
                     merged_pool.append(c)
 

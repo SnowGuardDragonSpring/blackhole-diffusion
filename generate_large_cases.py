@@ -672,12 +672,12 @@ RECIPES = [
 ]
 
 
-def generate_group(target_edges: int, start_idx: int) -> None:
+def generate_group(target_edges: int, start_idx: int, output_dir: str = 'edge_large') -> None:
     for j, (name, fn) in enumerate(RECIPES):
         idx = start_idx + j
         try:
             G = fn(target_edges)
-            save_graph(G, f'edge/edge{idx:03d}.txt')
+            save_graph(G, os.path.join(output_dir, f'edge{idx:03d}.txt'))
             print(f'  edge{idx:03d} [{name}] -> {G.number_of_nodes()}n/{G.number_of_edges()}e')
         except Exception as ex:
             print(f'  edge{idx:03d} [{name}] 生成失败: {ex}')
@@ -686,9 +686,22 @@ def generate_group(target_edges: int, start_idx: int) -> None:
 # ==================== 主入口 ====================
 
 if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description='生成 40 种全境对抗拓扑测试集')
+    parser.add_argument('--output-dir', default='edge_large', help='输出目录（默认 edge_large，避免覆盖现有 edge/）')
+    parser.add_argument('--force', action='store_true', help='若输出目录已存在，允许清空并重建')
+    args = parser.parse_args()
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(script_dir)
-    clear_existing_edge_files('edge')
+    out_dir = args.output_dir
+    if os.path.exists(out_dir):
+        if not args.force:
+            raise SystemExit(f"目录 {out_dir!r} 已存在；为防误删现有数据，请使用新目录或显式传入 --force")
+        clear_existing_edge_files(out_dir)
+    else:
+        os.makedirs(out_dir, exist_ok=True)
 
     num_recipes = len(RECIPES)  # 40 种
     num_recipes_num: int = 5     # 生成 5 个梯度 → 共 200 张图
@@ -698,6 +711,6 @@ if __name__ == '__main__':
         start_idx = (group - 1) * num_recipes + 1
         end_idx = group * num_recipes
         print(f"\n正在生成第 {group} 梯度：约 {target_edges:,} 条边的 {num_recipes} 种全境图数据 ({start_idx:03d}-{end_idx:03d})...")
-        generate_group(target_edges, start_idx)
+        generate_group(target_edges, start_idx, output_dir=out_dir)
 
     print(f"\n✅ {num_recipes} 种全境拓扑（共 {num_recipes * num_recipes_num} 个测试文件）全部生成完毕！")
