@@ -155,3 +155,14 @@ python -m blackhole_diffusion --version
 5. **基准库选择与 Windows Python 路径**：
    - `networkx.minimum_cycle_basis` 为纯 Python 实现，节点 `>= 400` 时单图可能耗时数分钟，中大图建议以 C 实现的 `igraph.minimum_cycle_basis` 作为 MCB 基准；
    - Windows 下若 `python` 指向 `Microsoft\WindowsApps\python.exe` 商店占位符，请使用真实安装路径（如 `pythoncore-3.14-64\python.exe`）执行测试。
+
+---
+
+## 7. 更新日志
+
+完整版本记录见 [CHANGELOG.md](./CHANGELOG.md)。
+
+- **`v0.2.3`**（2026-12-23）：修复 `blackhole_diffusion.py` 全部 9 处 Pylance 静态类型检查报错（不改变运行时逻辑）；为 `README.md` 补充英文检索关键词与 CI/PyPI 徽章；为 `try_blackhole.ipynb` 新增 `matplotlib` 图与环基可视化示例并改用 `%pip install`。
+- **`v0.2.2`**（2026-12-23）：统一 `BlackholeBasis` 与公开压缩 API 为二参数静态入口；`HighDimEdgeCycleReducer` 新增基于 `high_edges` 的生成树与伪环过滤；新增 `DevouringBlackholeBuilder.get_all_cycles` 静态入口、80 图基准报告 [BENCHMARK_80.md](./BENCHMARK_80.md) 及独立单测 [test/test_blackhole_unit.py](./test/test_blackhole_unit.py)（26/26 测试通过）。
+- **`v0.2.1`**（2026-12-22）：统一入口环校验 `_is_valid_chordless_cycle`（拦截带弦环与不连通环并集伪环）；新增压缩模块 CI 回归测试；调整 `generate_large_cases.py` 默认输出至 `edge_large/`。
+- **`v0.2.0`**（2026-12-22）：新增 `BlackholeBasis` 环基后处理压缩模块及 `compress_chordless_cycle_basis` / `compress_chordless_cycle_basis_edges` 公开压缩接口。
