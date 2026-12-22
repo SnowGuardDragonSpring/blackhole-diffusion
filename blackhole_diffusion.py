@@ -30,7 +30,7 @@ from typing import (
     Tuple,
 )
 
-__version__ = "0.1.5"
+__version__ = "0.2.0"
 
 
 # ── 纯静默调试桩（对外发布版本零外部依赖，保持生产环境静默） ──
@@ -3630,7 +3630,7 @@ class MainController:
         self.tree_basis = self.data_init.basis
 
     @staticmethod
-    def generate_target_cycles_original(global_edges, controller: Optional["MainController"] = None):
+    def generate_target_cycles_original(global_edges: Set[Tuple[int, int]]):
         """提取 3–5 环并增量消元，满秩或仅差 1 秩时提前退出。"""
         history_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]] = []
         is_full: bool = False
@@ -3653,9 +3653,9 @@ class MainController:
                 return history_cycles, is_full, target_dim
         return history_cycles, is_full, 6
 
-
+    @staticmethod
     def _try_high_dim_horton_before_devourer(
-        self,
+        global_edges: Set[Tuple[int, int]],
         history_cycles: List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]],
     ) -> Tuple[List[Tuple[FrozenSet[int], FrozenSet[Tuple[int, int]], FrozenSet[int]]], bool]:
         """在进入吞噬类前：用 len>4 长环构造 high_edges，按 min_len+1（最高6环）生成高维新环并跑局部 Horton。"""
@@ -3670,7 +3670,12 @@ class MainController:
         if gen_dim > 6:
             return history_cycles, False
 
-        reducer = HighDimEdgeCycleReducer(self.global_edges, list(cand_fs), self.global_target_rank)
+        data_init = DataInitialization(global_edges, debug=False)
+        global_target_rank = data_init.target_rank
+        global_adj = data_init.adj
+        global_edge_to_eid = data_init.edge_to_eid
+
+        reducer = HighDimEdgeCycleReducer(global_edges, list(cand_fs), global_target_rank)
         if not reducer.high_edges:
             return history_cycles, False
 
@@ -3685,9 +3690,9 @@ class MainController:
                 orig_nodes = frozenset(int(s[j:j + cs]) for j in range(0, len(s), cs))
                 if len(orig_nodes) == gen_dim and orig_nodes not in cand_fs and orig_nodes not in new_fs:
                     t = CyclesAndPathsFinder._make_triplet_inline(
-                        list(orig_nodes), self.global_adj, self.global_edge_to_eid
+                        list(orig_nodes), global_adj, global_edge_to_eid
                     )
-                    if t and StaticMethod.verify_chordless_cycle(t, self.global_adj):
+                    if t and StaticMethod.verify_chordless_cycle(t, global_adj):
                         new_fs.add(orig_nodes)
                         new_triplets.append(t)
 
@@ -3695,22 +3700,22 @@ class MainController:
             return history_cycles, False
 
         seed_nodes = {v for c in new_fs for v in c}
-        hb = DevouringBlackholeBuilder(self.global_edges, history_cycles)
+        hb = DevouringBlackholeBuilder(global_edges, history_cycles)
         horton_pool = hb.run_localized_horton(seed_nodes, history_cycles)
         merged = list(set(history_cycles) | set(new_triplets) | set(horton_pool))
         chordless = sorted(
-            [c for c in merged if StaticMethod.verify_chordless_cycle(c, self.global_adj)],
+            [c for c in merged if StaticMethod.verify_chordless_cycle(c, global_adj)],
             key=lambda c: len(c[2]),
         )
         return CSRBlackholeDevourer._final_incremental_reduction(
-            self.global_edges, chordless, self.global_target_rank
+            global_edges, chordless, global_target_rank
         )
 
     # ==================== 主迭代逻辑 ====================
     def iterate_target_cycles(self):
         """按 3–5 环提取 → 三级分流（gap==1 / <=10% 高维 Horton / 吞噬黑洞）补全无弦环基。"""
         # 第一阶段：提取 3–5 环并做增量消元
-        history_cycles, is_full, exit_dim = self.generate_target_cycles_original(self.global_edges, controller=self)
+        history_cycles, is_full, exit_dim = self.generate_target_cycles_original(self.global_edges)
         self._early_exit_dim = exit_dim
         self._iter_is_full = is_full
         history_cycles_chordless = sorted(
@@ -3746,7 +3751,7 @@ class MainController:
                                 return
                         break
             elif self.global_target_rank > 0 and gap <= 0.1 * self.global_target_rank:
-                history_cycles, is_full = self._try_high_dim_horton_before_devourer(history_cycles)
+                history_cycles, is_full = self._try_high_dim_horton_before_devourer(self.global_edges, history_cycles)
                 self._iter_is_full = is_full
                 if is_full:
                     yield from history_cycles
@@ -3821,6 +3826,402 @@ class MainController:
             )
         return final_basis
 
+
+# ==============================================================================
+# 🗜️ 环基后处理压缩模块
+# ==============================================================================
+class BlackholeBasis:
+    """
+    环基后处理压缩模块（面向对象的图编码、长环局部重构与增量消元压缩封装）。
+
+    内部联动 `DevouringBlackholeBuilder`、`MainController` 静态方法与
+    `StaticMethod._final_incremental_reduction`，支持：
+      - 门控过滤（仅当 max_len > 10 且 3–6 短环占比 <= 80% 时触发压缩）
+      - 长环拆边连通分量汇总关联短环，构建局部子图并调用静态提取/高维 Horton 压缩
+      - 无短环连接分量回退全局逐点 BFS 生成树挖掘更短无弦环
+      - 全图无弦 + 单连通分量校验，杜绝不连通伪环进入消元池
+    """
+
+    @staticmethod
+    def _extract_raw_edges(graph_or_edges):
+        """统一提取外部图对象（NetworkX / igraph）、边集合或文件路径的边列表。"""
+        if isinstance(graph_or_edges, str):
+            return _load_edges(graph_or_edges)
+        if hasattr(graph_or_edges, "get_edgelist") and callable(graph_or_edges.get_edgelist):
+            return list(graph_or_edges.get_edgelist())
+        if hasattr(graph_or_edges, "edges") and callable(graph_or_edges.edges):
+            return list(graph_or_edges.edges())
+        return list(graph_or_edges)
+
+    def __init__(self, edges, cycles=None, auto_seed: bool = True):
+        """
+        Args:
+            edges: 外部图对象（NetworkX / igraph）、Iterable[Tuple[Any, Any]] 或 文件路径 (str)
+            cycles: 可选，初始候选环集合（支持顶点集合/列表或边集合）
+            auto_seed: 当 cycles 为 None 时，是否自动提取短无弦环作为黑洞类初始种子
+        """
+        raw = self._extract_raw_edges(edges)
+        self._edges, self._sorted_long_ints, self._long_int_to_orig = (
+            IntPairBijectiveCodec.build_long_int_mapping(raw)
+        )
+        self._orig_to_idx = {
+            (type(self._long_int_to_orig[li]), self._long_int_to_orig[li]): idx
+            for idx, li in enumerate(self._sorted_long_ints)
+        }
+        self._adj: Dict[int, Set[int]] = defaultdict(set)
+        for u, v in self._edges:
+            self._adj[u].add(v)
+            self._adj[v].add(u)
+        self._edge_to_eid = {e: i for i, e in enumerate(sorted(self._edges))}
+
+        if self._edges:
+            comp, rank, _, v_cnt, e_cnt = StaticMethod.compute_components_and_rank(self._edges)
+        else:
+            comp, rank, v_cnt, e_cnt = 0, 0, 0, 0
+        self.num_components = comp
+        self.target_rank = rank
+        self.num_nodes = v_cnt
+        self.num_edges = e_cnt
+
+        if not self._edges:
+            init_triplets = []
+        elif cycles is not None:
+            init_triplets = self._encode_triplets(cycles)
+        elif auto_seed:
+            init_triplets, _, _ = MainController.generate_target_cycles_original(self._edges)
+        else:
+            init_triplets = []
+
+        self.controller = MainController(self._edges) if self._edges else None
+        self.builder = (
+            DevouringBlackholeBuilder(self._edges, init_triplets)
+            if self._edges
+            else None
+        )
+
+    def _decode_triplets(self, triplets, as_edges: bool = False, output_file: Optional[str] = None):
+        def _orig(idx: int):
+            return self._long_int_to_orig[self._sorted_long_ints[idx]]
+
+        vertex_cycles = []
+        edge_cycles = []
+        for cyc in triplets:
+            if not cyc or len(cyc) < 3:
+                continue
+            real_nodes = {_orig(node) for node in cyc[2]}
+            if not real_nodes:
+                continue
+            real_edges = []
+            for u_idx, v_idx in cyc[1]:
+                ru, rv = _orig(u_idx), _orig(v_idx)
+                try:
+                    real_edges.append((min(ru, rv), max(ru, rv)))
+                except TypeError:
+                    real_edges.append(
+                        (ru, rv)
+                        if (type(ru).__qualname__, str(ru)) <= (type(rv).__qualname__, str(rv))
+                        else (rv, ru)
+                    )
+            vertex_cycles.append(real_nodes)
+            edge_cycles.append(frozenset(real_edges))
+
+        result = edge_cycles if as_edges else vertex_cycles
+        if output_file:
+            fmt = (lambda e: f"{e[0]}-{e[1]}") if as_edges else str
+            _write_cycles(output_file, result, fmt)
+        return result
+
+    def _encode_triplets(self, cycles):
+        """将外部传入的顶点环或边环集合编码为三元组列表。"""
+        triplets = []
+        if not cycles:
+            return triplets
+
+        for cyc in cycles:
+            items = list(cyc)
+            if not items:
+                continue
+
+            is_edge_cycle = False
+            first = items[0]
+            if isinstance(first, tuple) and len(first) == 2:
+                ku = (type(first[0]), first[0])
+                kv = (type(first[1]), first[1])
+                if ku in self._orig_to_idx and kv in self._orig_to_idx:
+                    iu, iv = self._orig_to_idx[ku], self._orig_to_idx[kv]
+                    e = (iu, iv) if iu < iv else (iv, iu)
+                    if e in self._edge_to_eid:
+                        is_edge_cycle = True
+
+            if is_edge_cycle:
+                cyc_edges = set()
+                cyc_nodes = set()
+                valid = True
+                for item in items:
+                    if not (isinstance(item, tuple) and len(item) == 2):
+                        valid = False
+                        break
+                    ku, kv = (type(item[0]), item[0]), (type(item[1]), item[1])
+                    if ku not in self._orig_to_idx or kv not in self._orig_to_idx:
+                        valid = False
+                        break
+                    iu, iv = self._orig_to_idx[ku], self._orig_to_idx[kv]
+                    e = (iu, iv) if iu < iv else (iv, iu)
+                    if e not in self._edge_to_eid:
+                        valid = False
+                        break
+                    cyc_edges.add(e)
+                    cyc_nodes.add(iu)
+                    cyc_nodes.add(iv)
+                if not valid or len(cyc_nodes) < 3:
+                    continue
+            else:
+                cyc_nodes = set()
+                valid = True
+                for u in items:
+                    ku = (type(u), u)
+                    if ku not in self._orig_to_idx:
+                        valid = False
+                        break
+                    cyc_nodes.add(self._orig_to_idx[ku])
+                if not valid or len(cyc_nodes) < 3:
+                    continue
+                cyc_edges = set()
+                for iu in cyc_nodes:
+                    for iv in self._adj.get(iu, ()):
+                        if iv in cyc_nodes and iu < iv:
+                            cyc_edges.add((iu, iv))
+
+            eids = frozenset(self._edge_to_eid[e] for e in cyc_edges if e in self._edge_to_eid)
+            triplets.append((eids, frozenset(cyc_edges), frozenset(cyc_nodes)))
+        return triplets
+
+    def try_high_dim_horton(self, cycles, as_edges: bool = False, output_file: Optional[str] = None):
+        """直接调用静态函数 MainController._try_high_dim_horton_before_devourer 压缩给定环集合。"""
+        if not self._edges:
+            return []
+        cand_triplets = self._encode_triplets(cycles)
+        tried_cycles, _ = MainController._try_high_dim_horton_before_devourer(self._edges, cand_triplets)
+        return self._decode_triplets(tried_cycles, as_edges=as_edges, output_file=output_file)
+
+    def compress(
+        self,
+        cycles,
+        initial_basis=None,
+        as_edges: bool = False,
+        output_file: Optional[str] = None,
+        rounds: int = 1,
+        enable_filter: bool = True,
+        min_max_len: int = 10,
+        max_short_ratio: float = 0.8,
+    ):
+        """调用 StaticMethod._final_incremental_reduction 与内嵌闭包多轮长环拆边压缩给定候选环基。"""
+        if not self._edges:
+            return []
+        cand_triplets = self._encode_triplets(cycles)
+        init_triplets = self._encode_triplets(initial_basis) if initial_basis else None
+        reduced_cycles, _, _, is_full = StaticMethod._final_incremental_reduction(
+            self._edges,
+            cand_triplets,
+            self.target_rank,
+            initial_basis=init_triplets,
+        )
+
+        # 若外部传入的成形环基中存在带弦环（导致直接过滤后未满秩），对其诱导子图拆解出无弦环并补全满秩
+        if not is_full and len(reduced_cycles) < self.target_rank:
+            chorded_sub_edges: Set[Tuple[int, int]] = set()
+            for c in cand_triplets:
+                if len(c[1]) != len(c[2]):
+                    nodes_c = c[2]
+                    for u in nodes_c:
+                        for v in self._adj.get(u, ()):
+                            if v in nodes_c and u < v:
+                                chorded_sub_edges.add((u, v))
+            decomposed_pool = list(reduced_cycles)
+            if chorded_sub_edges:
+                decomposed_pool.extend(MainController(chorded_sub_edges).get_more_long_cycles())
+                reduced_cycles, _, _, is_full = StaticMethod._final_incremental_reduction(
+                    self._edges, decomposed_pool, self.target_rank
+                )
+            if not is_full and len(reduced_cycles) < self.target_rank:
+                decomposed_pool.extend(DevouringBlackholeBuilder(self._edges, reduced_cycles).get_more_long_cycles())
+                reduced_cycles, _, _, is_full = StaticMethod._final_incremental_reduction(
+                    self._edges, decomposed_pool, self.target_rank
+                )
+        if not reduced_cycles or rounds <= 0 or self.controller is None:
+            return self._decode_triplets(reduced_cycles, as_edges=as_edges, output_file=output_file)
+
+        ctrl = self.controller
+        global_adj = ctrl.global_adj
+
+        def _is_true_chordless_cycle(c) -> bool:
+            if not StaticMethod.verify_chordless_cycle(c, global_adj):
+                return False
+            nodes = c[2]
+            start = next(iter(nodes))
+            visited = {start}
+            q = deque([start])
+            while q:
+                cur_n = q.popleft()
+                for nxt in global_adj.get(cur_n, ()):
+                    if nxt in nodes and nxt not in visited:
+                        visited.add(nxt)
+                        q.append(nxt)
+            return len(visited) == len(nodes)
+
+        def _compress_one_round(cur_cycles, round_idx: int):
+            if enable_filter:
+                max_len = max((len(c[2]) for c in cur_cycles), default=0)
+                short_ratio = sum(1 for c in cur_cycles if len(c[2]) <= 6) / len(cur_cycles)
+                if max_len <= min_max_len or short_ratio > max_short_ratio:
+                    return cur_cycles, False
+
+            long_cycs = [c for c in cur_cycles if len(c[2]) > 6]
+            if not long_cycs:
+                return cur_cycles, False
+
+            long_edges: Set[Tuple[int, int]] = set()
+            for c in long_cycs:
+                long_edges.update(c[1])
+
+            # 只取长环边拆出的连通分量（不跳过纯树分量），用点汇总短环形成局部子图 edges，分别调用两个静态函数
+            comp_edge_groups = StaticMethod.get_connected_components_edges(long_edges)
+            extra_candidates = []
+            seen_bfs_nodes: Set[FrozenSet[int]] = set()
+            for comp_edges in comp_edge_groups:
+                comp_nodes = {u for e in comp_edges for u in e}
+                comp_short = [c for c in cur_cycles if len(c[2]) <= 6 and (c[2] & comp_nodes)]
+
+                if not comp_short:
+                    # 没有与短环的连接点：对分量内每个点跑一遍全局 BFS 生成树，汇总无弦环
+                    for root in sorted(comp_nodes):
+                        parent: Dict[int, Optional[int]] = {root: None}
+                        depth: Dict[int, int] = {root: 0}
+                        q_bfs = deque([root])
+                        tree_edges_local: Set[Tuple[int, int]] = set()
+                        while q_bfs:
+                            u = q_bfs.popleft()
+                            for v in global_adj.get(u, ()):
+                                if v not in parent:
+                                    parent[v] = u
+                                    depth[v] = depth[u] + 1
+                                    tree_edges_local.add((u, v) if u < v else (v, u))
+                                    q_bfs.append(v)
+
+                        for eu, ev in self._edges:
+                            if (eu, ev) in tree_edges_local or eu not in parent or ev not in parent:
+                                continue
+                            # 回溯 LCA 提取基本环节点
+                            a, b = eu, ev
+                            cyc_set: Set[int] = set()
+                            while depth[a] > depth[b]:
+                                cyc_set.add(a)
+                                a = parent[a]  # type: ignore[assignment]
+                            while depth[b] > depth[a]:
+                                cyc_set.add(b)
+                                b = parent[b]  # type: ignore[assignment]
+                            while a != b:
+                                cyc_set.add(a)
+                                cyc_set.add(b)
+                                a = parent[a]  # type: ignore[assignment]
+                                b = parent[b]  # type: ignore[assignment]
+                            cyc_set.add(a)
+                            if len(cyc_set) < 3:
+                                continue
+                            fs_nodes = frozenset(cyc_set)
+                            if fs_nodes in seen_bfs_nodes:
+                                continue
+                            if all(len(global_adj.get(x, ()) & fs_nodes) == 2 for x in fs_nodes):
+                                seen_bfs_nodes.add(fs_nodes)
+                                t = CyclesAndPathsFinder._make_triplet_inline(
+                                    list(fs_nodes), global_adj, self._edge_to_eid
+                                )
+                                if t:
+                                    extra_candidates.append(t)
+                    continue
+
+                local_edges = set(comp_edges)
+                for c in comp_short:
+                    local_edges.update(c[1])
+
+                _, local_rank, _, _, _ = StaticMethod.compute_components_and_rank(local_edges)
+                if local_rank <= 0:
+                    continue
+
+                local_gen_cycles, _, _ = MainController.generate_target_cycles_original(local_edges)
+                local_tried_cycles, _ = MainController._try_high_dim_horton_before_devourer(local_edges, comp_short)
+                extra_candidates.extend(local_gen_cycles)
+                extra_candidates.extend(local_tried_cycles)
+
+            if not extra_candidates:
+                return cur_cycles, False
+
+            merged_pool = []
+            seen_nodes = set()
+            for c in (list(cur_cycles) + extra_candidates):
+                if not c or len(c) < 3 or c[2] in seen_nodes:
+                    continue
+                if _is_true_chordless_cycle(c):
+                    seen_nodes.add(c[2])
+                    merged_pool.append(c)
+
+            next_cycles, _, _, _ = StaticMethod._final_incremental_reduction(
+                self._edges, merged_pool, self.target_rank
+            )
+
+            cur_len = sum(len(c[2]) for c in cur_cycles)
+            next_len = sum(len(c[2]) for c in next_cycles)
+            improved = (len(next_cycles) > len(cur_cycles)) or (
+                len(next_cycles) == len(cur_cycles) and next_len < cur_len
+            )
+            return (next_cycles, True) if improved else (cur_cycles, False)
+
+        cur = reduced_cycles
+        for r in range(rounds):
+            cur, should_continue = _compress_one_round(cur, r)
+            if not should_continue:
+                break
+        return self._decode_triplets(cur, as_edges=as_edges, output_file=output_file)
+
+    @staticmethod
+    def compress_basis(
+        edges,
+        cycles,
+        initial_basis=None,
+        as_edges: bool = False,
+        output_file: Optional[str] = None,
+        rounds: int = 1,
+        enable_filter: bool = True,
+        min_max_len: int = 10,
+        max_short_ratio: float = 0.8,
+    ):
+        """
+        环基后处理压缩 —— 单独静态函数封装入口。
+
+        无需手动实例化 BlackholeBasis，直接传入边集与候选环基即可完成多轮后处理压缩。
+
+        Args:
+            edges: Iterable[Tuple[Any, Any]] 或 文件路径 (str)
+            cycles: 候选环集合（支持顶点集合/列表或边集合）
+            initial_basis: 可选，初始基底环集合
+            as_edges: 是否以边集合形式返回（默认 False 返回顶点集合列表）
+            output_file: 可选，输出文件路径
+            rounds: 可控压缩轮次（默认 1，无改善时提前收敛退出）
+
+        Returns:
+            List[Set[Any]] 或 List[FrozenSet[Tuple[Any, Any]]]
+        """
+        processor = BlackholeBasis(edges, auto_seed=False)
+        return processor.compress(
+            cycles,
+            initial_basis=initial_basis,
+            as_edges=as_edges,
+            output_file=output_file,
+            rounds=rounds,
+            enable_filter=enable_filter,
+            min_max_len=min_max_len,
+            max_short_ratio=max_short_ratio,
+        )
 
 
 # ==============================================================================
@@ -3932,6 +4333,62 @@ def chordless_cycle_basis_edges(edges, output_file=None):
     if output_file:
         _write_cycles(output_file, result, lambda e: f"{e[0]}-{e[1]}")
     return result
+
+
+def compress_chordless_cycle_basis(
+    edges,
+    cycles,
+    initial_basis=None,
+    output_file=None,
+    rounds: int = 1,
+    enable_filter: bool = False,
+    min_max_len: int = 10,
+    max_short_ratio: float = 0.8,
+):
+    """
+    环基后处理压缩公开 API —— 顶点集合版。
+
+    默认不启用内部过滤条件（enable_filter=False），直接对外部传入图与环基执行无弦转换与压缩。
+    """
+    return BlackholeBasis.compress_basis(
+        edges,
+        cycles,
+        initial_basis=initial_basis,
+        as_edges=False,
+        output_file=output_file,
+        rounds=rounds,
+        enable_filter=enable_filter,
+        min_max_len=min_max_len,
+        max_short_ratio=max_short_ratio,
+    )
+
+
+def compress_chordless_cycle_basis_edges(
+    edges,
+    cycles,
+    initial_basis=None,
+    output_file=None,
+    rounds: int = 1,
+    enable_filter: bool = False,
+    min_max_len: int = 10,
+    max_short_ratio: float = 0.8,
+):
+    """
+    环基后处理压缩公开 API —— 边集合版。
+
+    默认不启用内部过滤条件（enable_filter=False），直接对外部传入图与环基执行无弦转换与压缩。
+    """
+    return BlackholeBasis.compress_basis(
+        edges,
+        cycles,
+        initial_basis=initial_basis,
+        as_edges=True,
+        output_file=output_file,
+        rounds=rounds,
+        enable_filter=enable_filter,
+        min_max_len=min_max_len,
+        max_short_ratio=max_short_ratio,
+    )
 
 
 # ==============================================================================

@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.2.0] - 2026-12-22
+
+### Added / 新增
+- **Cycle Basis Post-Processing Compression Module (`BlackholeBasis`)**:
+  - Added `BlackholeBasis` with `compress`, `BlackholeBasis.compress_basis`, and `try_high_dim_horton`.
+  - Supports external `networkx.Graph`, `igraph.Graph`, edge iterables, and edge file paths; automatically decomposes chorded cycles in external full-rank bases into 100% chordless full-rank cycles.
+  - Supports multi-round controllable compression (`rounds`), parameterized gating (`enable_filter`, `min_max_len`, `max_short_ratio`), component-based local subgraph reconstruction, per-vertex global BFS fallback for disconnected-from-short components, and strict full-graph chordless + single-component validation.
+  - 新增 `BlackholeBasis` 环基后处理压缩模块，支持外部图与带弦环基转无弦满秩、多轮可控压缩、局部子图重构与无短环连通分量逐点全局 BFS 回退。
+- **Public Compression APIs**:
+  - Added `compress_chordless_cycle_basis` and `compress_chordless_cycle_basis_edges` (default `enable_filter=False`).
+  - 新增公开压缩接口 `compress_chordless_cycle_basis` 与 `compress_chordless_cycle_basis_edges`。
+- **Static `MainController` Helpers**:
+  - Converted `MainController.generate_target_cycles_original` and `MainController._try_high_dim_horton_before_devourer` into `@staticmethod` entry points.
+  - 将 `MainController.generate_target_cycles_original` 与 `_try_high_dim_horton_before_devourer` 统一为静态方法。
+
 ## [0.1.5] - 2026-12-21
 
 ### Fixed / 修复
