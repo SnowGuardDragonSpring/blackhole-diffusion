@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.2.3] - 2026-12-23
+
+### Fixed / 修复
+- **Static Type Annotations (`blackhole_diffusion.py`)**: Fixed all 9 Pylance static type diagnostics (`Optional[int]` narrowing in `MainController.iterate_target_cycles`, `Any` duck-typing in `BlackholeBasis.__init__`, `set(edges)` conversion in `_build_adj_and_rank`, and `set()` default in `_bfs_chordless` / `_bfs_seed_cycles`) without altering runtime behavior.
+  - 修复 `blackhole_diffusion.py` 全部 9 处 Pylance 静态类型检查报错（不改变任何运行时逻辑）。
+
+### Docs & Examples / 文档与示例
+- **README & Interactive Notebook (`try_blackhole.ipynb`)**: Added English search keywords and badges to `README.md`, added `matplotlib` graph & cycle visualization to `try_blackhole.ipynb`, and switched notebook package installation to `%pip install`.
+  - 为 `README.md` 补充英文检索关键词与徽章，在 `try_blackhole.ipynb` 中新增 `matplotlib` 图与环基可视化示例并改用 `%pip install`。
+
 ## [0.2.2] - 2026-12-23
 
 ### Changed / 架构与接口优化
