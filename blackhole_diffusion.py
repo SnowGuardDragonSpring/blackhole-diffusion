@@ -3797,15 +3797,17 @@ class MainController:
                                 e_s = (su, sv) if su < sv else (sv, su)
                                 if e_s in te_loc or su not in par or sv not in par:
                                     continue
-                                a, b = su, sv
+                                a: Optional[int] = su
+                                b: Optional[int] = sv
                                 cs: Set[int] = set()
-                                while dep[a] > dep[b]:
-                                    cs.add(a); a = par[a]  # type: ignore[assignment]
-                                while dep[b] > dep[a]:
-                                    cs.add(b); b = par[b]  # type: ignore[assignment]
-                                while a != b:
-                                    cs.add(a); cs.add(b); a = par[a]; b = par[b]  # type: ignore[assignment]
-                                cs.add(a)
+                                while a is not None and b is not None and dep[a] > dep[b]:
+                                    cs.add(a); a = par[a]
+                                while a is not None and b is not None and dep[b] > dep[a]:
+                                    cs.add(b); b = par[b]
+                                while a is not None and b is not None and a != b:
+                                    cs.add(a); cs.add(b); a = par[a]; b = par[b]
+                                if a is not None:
+                                    cs.add(a)
                                 if len(cs) >= 3:
                                     sc_t = CyclesAndPathsFinder._make_triplet_inline(list(cs), self.global_adj, self.global_edge_to_eid)
                                     if sc_t and StaticMethod.verify_chordless_cycle(sc_t, self.global_adj) and gap_reducer.check_independent(sc_t):
@@ -3897,12 +3899,12 @@ class MainController:
 class BlackholeBasis:
     """环基后处理压缩模块：联动 MainController / DevouringBlackholeBuilder / _final_incremental_reduction。"""
 
-    def __init__(self, edges, cycles=None, auto_seed: bool = True):
+    def __init__(self, edges: Any, cycles: Any = None, auto_seed: bool = True):
         if isinstance(edges, str):
             raw = _load_edges(edges)
-        elif hasattr(edges, "get_edgelist") and callable(edges.get_edgelist):
+        elif callable(getattr(edges, "get_edgelist", None)):
             raw = list(edges.get_edgelist())
-        elif hasattr(edges, "edges") and callable(edges.edges):
+        elif callable(getattr(edges, "edges", None)):
             raw = list(edges.edges())
         else:
             raw = list(edges)
@@ -4031,10 +4033,11 @@ class BlackholeBasis:
 
     @staticmethod
     def _build_adj_and_rank(edges: Iterable[Tuple[int, int]]) -> Tuple[Dict[int, Set[int]], int]:
+        edge_set = set(edges)
         adj: Dict[int, Set[int]] = defaultdict(set)
-        for u, v in edges:
+        for u, v in edge_set:
             adj[u].add(v); adj[v].add(u)
-        rank = StaticMethod.compute_components_and_rank(edges)[1] if edges else 0
+        rank = StaticMethod.compute_components_and_rank(edge_set)[1] if edge_set else 0
         return adj, rank
 
     @staticmethod
@@ -4131,7 +4134,7 @@ class BlackholeBasis:
                     while a != b: cs.update((a, b)); a, b = parent[a], parent[b]  # type: ignore[assignment]
                     cs.add(a)
                     fs = frozenset(cs)
-                    if len(fs) >= 3 and fs not in seen_fs and all(len(adj.get(x, ()) & fs) == 2 for x in fs):
+                    if len(fs) >= 3 and fs not in seen_fs and all(len(adj.get(x, set()) & fs) == 2 for x in fs):
                         seen_fs.add(fs)
                         t = CyclesAndPathsFinder._make_triplet_inline(list(fs), adj, edge_to_eid)
                         if t:
@@ -4312,7 +4315,7 @@ class BlackholeBasis:
                 while a != b: cs.update((a, b)); a, b = parent[a], parent[b]  # type: ignore[assignment]
                 cs.add(a)
                 fs = frozenset(cs)
-                if len(fs) >= 3 and fs not in seen_ep and all(len(adj.get(x, ()) & fs) == 2 for x in fs):
+                if len(fs) >= 3 and fs not in seen_ep and all(len(adj.get(x, set()) & fs) == 2 for x in fs):
                     seen_ep.add(fs)
                     t = CyclesAndPathsFinder._make_triplet_inline(list(fs), adj, edge_to_eid)
                     if t:
