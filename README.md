@@ -1,5 +1,8 @@
 # Blackhole Diffusion
 
+> **Keywords**: `Chordless Cycle Basis` · `Cycle Space Compression` · `GF(2) Full-Rank` · `Zero-Dependency Pure Python`  
+> [![CI](https://github.com/SnowGuardDragonSpring/blackhole-diffusion/actions/workflows/ci.yml/badge.svg)](https://github.com/SnowGuardDragonSpring/blackhole-diffusion/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/blackhole-diffusion.svg)](https://pypi.org/project/blackhole-diffusion/)
+
 纯 Python 实现的无弦圈基（Chordless Cycle Basis）与环基压缩工具，核心代码不依赖第三方库。
 
 > [!NOTE]
