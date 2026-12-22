@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.2.2] - 2026-12-23
+
+### Changed / 架构与接口优化
+- **Static Two-Argument `BlackholeBasis` & Public Compression APIs**:
+  - Refactored `BlackholeBasis.compress(edges, cycles)` and `BlackholeBasis.compress_basis(edges, cycles)` along with `compress_chordless_cycle_basis(edges, cycles, output_file=None)` and `compress_chordless_cycle_basis_edges(edges, cycles, output_file=None)` into clean two-argument static entry points with full type annotations.
+  - 将 `BlackholeBasis` 压缩链路与公开压缩 API 统一精简为标准二参数静态入口并补齐类型注解。
+
+### Added / 新增
+- **`HighDimEdgeCycleReducer` Spanning Tree & Pseudo-Cycle Filter**:
+  - Added `high_tree_basis` on `self.high_edges` with high-dimensional chordless verification to filter out pseudo-cycles before decoding.
+  - 在 `HighDimEdgeCycleReducer` 中新增基于 `self.high_edges` 的全局生成树与高维无弦伪环过滤（`self.high_tree_basis`）。
+- **`DevouringBlackholeBuilder.get_all_cycles`**:
+  - Added static entry point `(global_edges, candidates)` for direct full-rank chordless basis construction and reduction.
+  - 新增静态入口 `DevouringBlackholeBuilder.get_all_cycles`。
+- **Standalone Unit Test Suite (`test/test_blackhole_unit.py`)**:
+  - Added 7 standalone `unittest` tests verifying `GF(2)` full rank, 2-regular chordlessness, file I/O, compression non-regression, and `get_all_cycles` (26/26 tests passing with `test/test_basic.py`).
+  - 新增 `test/test_blackhole_unit.py`（7 项 `GF(2)` 满秩与无弦校验单测，与 `test/test_basic.py` 合计 26 项全部通过）。
+
+### Benchmark / 80 图全量基准 (`001–080`)
+- **80 / 80 OK** (`100%` full-rank & chordless): `BH` `858,781` → `Comp` `705,618` (`0.1321x` vs `NetworkX` `5,341,971`), **`1.0998x` MCB** across 76 comparable graphs (`44/76` exact `1.000x`), `BH=345.48s + Comp=101.72s`, peak RSS `753.4 MiB` (vs `igraph` `883.7 MiB`).
+
 ## [0.2.1] - 2026-12-22
 
 ### Fixed / 修复与加固

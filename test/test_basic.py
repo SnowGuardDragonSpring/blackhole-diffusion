@@ -286,26 +286,26 @@ class TestBlackholeDiffusion(unittest.TestCase):
             (1, 2), (2, 3), (3, 4), (4, 1), (1, 3),
             (5, 6), (6, 7), (7, 5),
         }
-        res = compress_chordless_cycle_basis(edges, [{1, 2, 3, 4}, {5, 6, 7}], rounds=1)
+        res = compress_chordless_cycle_basis(edges, [{1, 2, 3, 4}, {5, 6, 7}])
         self.assertEqual(len(res), 3)
         for cyc in res:
             self.assertEqual(len(cyc), 3)
 
-        # 2. 不连通三角形并集（伪环）在 rounds=0 下也必须被入口校验拦截并拆解
+        # 2. 不连通三角形并集（伪环）也必须被入口校验拦截并拆解
         disjoint_edges = {
             (1, 2), (2, 3), (3, 1),
             (4, 5), (5, 6), (6, 4),
             (7, 8), (8, 9), (9, 7),
         }
         res_disjoint = compress_chordless_cycle_basis(
-            disjoint_edges, [{1, 2, 3, 4, 5, 6}, {7, 8, 9}], rounds=0
+            disjoint_edges, [{1, 2, 3, 4, 5, 6}, {7, 8, 9}]
         )
         self.assertEqual(len(res_disjoint), 3)
         for cyc in res_disjoint:
             self.assertEqual(len(cyc), 3)
 
     def test_compress_api_rounds_and_filter_parameters(self):
-        """测试可控压缩轮次 rounds 与参数化过滤门控（enable_filter / min_max_len / max_short_ratio）"""
+        """测试静默/静态双参数压缩入口 compress / compress_basis"""
         # 构建 5x5 网格图（理论秩 16，全 4-环）
         edges = set()
         for r in range(5):
@@ -317,15 +317,13 @@ class TestBlackholeDiffusion(unittest.TestCase):
         base = chordless_cycle_basis(edges)
         self.assertEqual(len(base), 16)
 
-        res_r0 = compress_chordless_cycle_basis(edges, base, rounds=0)
-        res_r2 = compress_chordless_cycle_basis(edges, base, rounds=2, enable_filter=False)
-        res_filt = BlackholeBasis.compress_basis(
-            edges, base, rounds=2, enable_filter=True, min_max_len=10, max_short_ratio=0.8
-        )
-        self.assertEqual(len(res_r0), 16)
-        self.assertEqual(len(res_r2), 16)
-        self.assertEqual(len(res_filt), 16)
-        self.assertEqual(sum(len(c) for c in res_r2), 64)
+        res_c = compress_chordless_cycle_basis(edges, base)
+        res_s = BlackholeBasis.compress(edges, base)
+        res_b = BlackholeBasis.compress_basis(edges, base)
+        self.assertEqual(len(res_c), 16)
+        self.assertEqual(len(res_s), 16)
+        self.assertEqual(len(res_b), 16)
+        self.assertEqual(sum(len(c) for c in res_s), 64)
 
     def test_compress_api_edge_cases_and_edges_output(self):
         """测试压缩 API 的空图、树图、字符串节点、边集合输出与文件落盘"""
@@ -346,17 +344,15 @@ class TestBlackholeDiffusion(unittest.TestCase):
             self.assertTrue(os.path.isfile(out_e))
 
     def test_blackhole_basis_class_direct(self):
-        """测试 BlackholeBasis 类属性与 try_high_dim_horton / compress 方法"""
+        """测试 BlackholeBasis 类属性与 compress 静态方法"""
         edges = {(1, 2), (2, 3), (3, 4), (4, 1), (1, 3)}
         bh = BlackholeBasis(edges, auto_seed=False)
         self.assertEqual(bh.num_nodes, 4)
         self.assertEqual(bh.num_edges, 5)
         self.assertEqual(bh.num_components, 1)
         self.assertEqual(bh.target_rank, 2)
-        comp = bh.compress([{1, 2, 3, 4}], rounds=1)
+        comp = BlackholeBasis.compress(edges, [{1, 2, 3, 4}])
         self.assertEqual(len(comp), 2)
-        tried = bh.try_high_dim_horton(comp)
-        self.assertEqual(len(tried), 2)
 
 
 if __name__ == "__main__":
