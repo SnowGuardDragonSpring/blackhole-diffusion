@@ -1,4 +1,4 @@
-# Blackhole Diffusion
+# Blackhole Diffusion（黑洞弥散）
 
 > **Keywords**: `Chordless Cycle Basis` · `Cycle Space Compression` · `GF(2) Full-Rank` · `Zero-Dependency Pure Python`  
 > [![CI](https://github.com/SnowGuardDragonSpring/blackhole-diffusion/actions/workflows/ci.yml/badge.svg)](https://github.com/SnowGuardDragonSpring/blackhole-diffusion/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/blackhole-diffusion.svg)](https://pypi.org/project/blackhole-diffusion/)
