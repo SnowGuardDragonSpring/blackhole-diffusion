@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "blackhole-diffusion"
 version = "0.2.3"
-description = "Pure Python full-rank chordless cycle basis — zero dependencies"
+description = "Blackhole Diffusion（黑洞弥散）：Pure Python full-rank chordless cycle basis — zero dependencies"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [{name = "@m15154178071-cmyk"}]
 keywords = [
     "graph", "cycle", "cycle-basis", "chordless-cycle",
     "minimum-cycle-basis", "graph-theory", "topology",
-    "zero-dependencies", "pure-python"
+    "zero-dependencies", "pure-python", "黑洞弥散"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
